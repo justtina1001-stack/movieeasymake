@@ -6,6 +6,7 @@ const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
 const html = fs.readFileSync(path.join(__dirname, '../static/index.html'), 'utf8');
 const fast = 'fasth3_omni_nvfp4';
+const dmad = 'dmad_h3_8step';
 
 function fixture() {
   const elements = new Map(), storage = new Map();
@@ -42,7 +43,7 @@ test('quick and short-film pages retain H3 and FastH3 and offer the installed de
   for(const id of ['videoModel','sfVideoModel']){
     const select=html.match(new RegExp(`<select id="${id}" aria-describedby="${id}Hint">([\\s\\S]*?)</select>`));
     assert.ok(select,id);
-    assert.deepEqual([...select[1].matchAll(/value="([^"]+)"/g)].map(m=>m[1]),['h3',fast,'pika_h3_flex','h3_ref_patch','freevideo_vdn_h3']);
+    assert.deepEqual([...select[1].matchAll(/value="([^"]+)"/g)].map(m=>m[1]),['h3',fast,dmad,'pika_h3_flex','h3_ref_patch','freevideo_vdn_h3']);
   }
 });
 
@@ -72,21 +73,25 @@ test('Fast drafts reload without losing H3 settings and legacy drafts choose H3'
   assert.equal(element('#videoModel').value,'h3');assert.equal(c.currentSettings().video_model,'h3');
 });
 
-test('Pika and Ref Patch send fixed recipes and restore the original H3 choices after a reload',()=>{
-  for (const [model,steps,scheduler] of [['pika_h3_flex',6,'manual'],['h3_ref_patch',20,'simple']]) {
+test('dedicated video models send fixed recipes and restore the original H3 choices after a reload',()=>{
+  for (const [model,steps,scheduler] of [['pika_h3_flex',6,'manual'],['h3_ref_patch',20,'simple'],[dmad,8,'simple']]) {
     const {c,element,storage}=fixture();
     c.state.customLoras=[{name:'kept.safetensors',strength:0.5}];
     element('#memoryOptimization').checked=true;element('#qualityMode').value='turbo_fast';
+    element('#videoVae').value='int8';element('#freevideoPreviewFirst').checked=true;
     element('#steps').value=4;element('#scheduler').value='beta';c.persistForm();
     element('#videoModel').value=model;c.changeVideoModel();
     const payload=c.currentSettings();
     assert.equal(payload.video_model,model);assert.equal(payload.steps,steps);assert.equal(payload.scheduler,scheduler);
     assert.equal(payload.quality_mode,'native');assert.equal(payload.memory_optimization,false);assert.equal(payload.custom_loras.length,0);
     assert.equal(element('#qualityMode').disabled,true);assert.equal(element('#scheduler').disabled,true);
+    assert.equal(payload.freevideo_preview_first,undefined);
+    assert.equal(payload.video_vae,model===dmad?'auto':'int8');
     c.state=JSON.parse(storage.get('state'));c.restoreForm();
     assert.equal(element('#videoModel').value,model);
     element('#videoModel').value='h3';c.changeVideoModel();
     assert.equal(element('#qualityMode').value,'turbo_fast');assert.equal(element('#memoryOptimization').checked,true);
+    assert.equal(element('#videoVae').value,'int8');assert.equal(element('#videoVae').disabled,false);
     assert.equal(c.state.customLoras[0].name,'kept.safetensors');
   }
   assert.match(html,/<option value="manual" hidden>Pika 專用時間表/);
@@ -136,7 +141,7 @@ test('short-film Fast controls project fixed settings without overwriting saved 
 });
 
 test('short-film dedicated model controls preserve stored H3 preferences',()=>{
-  for(const model of ['pika_h3_flex','h3_ref_patch']){
+  for(const model of ['pika_h3_flex','h3_ref_patch',dmad]){
     const {c,element}=fixture();
     c.project={video_model:model,quality_mode:'turbo_ref_quality_v11',memory_optimization:true,custom_loras:[{name:'kept'}]};
     const before=JSON.stringify(c.project);c.syncShortFilmAcceleration();
@@ -147,7 +152,7 @@ test('short-film dedicated model controls preserve stored H3 preferences',()=>{
 
 test('job reuse restores the actual model and legacy history clears a previous Fast choice',async()=>{
   const {c,element}=fixture();c.state.replacement={};
-  for(const selection of [fast,'pika_h3_flex','h3_ref_patch',undefined]){
+  for(const selection of [fast,'pika_h3_flex','h3_ref_patch',dmad,undefined]){
     c.recipe={request:{mode:'t2v',video_model:selection,quality_mode:'native',steps:selection?8:20},assets:{},job:{}};
     await c.applyJobRecipe('job');
     assert.equal(element('#videoModel').value,selection||'h3');

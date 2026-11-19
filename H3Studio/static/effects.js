@@ -72,6 +72,10 @@
     }
     function invalidateReview() { if(state.preview && signature()!==state.previewSignature) $('effectReviewStatus').textContent='設定或素材已變更，請關閉後重新檢查。'; updateControls(); }
     function sourceAsset() {return state.assets[$('effectSourceMode').value];}
+    function selectedModel() {
+      const profiles=state.status?.models || state.status?.video_models || [];
+      return profiles.find(item=>item.id===$('effectVideoModel').value);
+    }
     function needsOriginalChoice(packet=state.preview) {return ['unavailable','failed'].includes((packet?.h3_translation || packet?.generation?.h3_translation)?.status);}
     function currentReview() {
       const expires=state.preview?.review_expires_at;
@@ -79,13 +83,17 @@
     }
     function selectedReady() {
       if($('effectSourceMode').value==='video') return state.status?.import_ready !== false;
-      const profiles=state.status?.models || state.status?.video_models || [];
-      const model=profiles.find(item=>item.id===$('effectVideoModel').value);
+      const model=selectedModel();
       const mode=$('effectSourceMode').value==='image'?'fl2va':'t2v';
       return state.status?.ready===true && model?.ready===true && (!model.mode_ready || model.mode_ready[mode]!==false);
     }
     function localError() {
       const spec=readSpec();
+      if(spec.video_model==='dmad_h3_8step') {
+        if(spec.source_mode==='image') return 'DMAD H3 僅支援文字生影片。請改用文字來源，或切換成支援參考圖的影片模型。';
+        const model=selectedModel();
+        if(spec.source_mode==='text' && Math.round(spec.source_duration*24)>124 && model?.ready && model.dmad_h3_long_duration_supported!==true) return '目前引擎的 DMAD H3 支援 5 秒；更長的原片需要作者的記憶體最佳化節點。';
+      }
       if(spec.source_mode!=='text' && !sourceAsset()) return spec.source_mode==='video'?'請先上傳來源影片。':'請先上傳參考圖片。';
       if(!Number.isFinite(spec.duration)||spec.duration<.25||spec.duration>10) return '成品長度需介於 0.25～10 秒。';
       if(![12,24,30].includes(spec.fps)) return '請選擇支援的輸出 FPS。';
@@ -103,6 +111,7 @@
       $('effectSourceSection').classList.toggle('hidden',mode==='text');
       $('effectGenerationFields').classList.toggle('hidden',mode==='video');
       const freevideo=mode!=='video'&&$('effectVideoModel').value==='freevideo_vdn_h3';
+      const dmad=mode!=='video'&&$('effectVideoModel').value==='dmad_h3_8step';
       $('effectFreevideoQualityWrap').classList.toggle('hidden',!freevideo);
       $('effectFreevideoQuality').disabled=!freevideo||busy;
       $('effectFreevideoQualityHint').textContent=freevideoRecipeText($('effectFreevideoQuality').value);
@@ -128,8 +137,8 @@
       $('effectTimingHint').textContent=spec.timing_mode==='retime'?'使用完整原片等比例變速，不會裁掉後半段；成品秒數可比原片短或長。這是後製變速，不會提高模型生成速度。':'以原速擷取指定起點與長度；若要把完整 5 秒縮成 2 秒，請選「完整原片變速」。';
       const preset=state.catalog.find(item=>item.id===$('effectKind').value)||presets[$('effectKind').value];
       $('effectPresetHint').textContent=preset?.description||'';
-      const model=(state.status?.models||state.status?.video_models||[]).find(item=>item.id===$('effectVideoModel').value);
-      $('effectModelHint').textContent=mode==='video'?'匯入影片只執行後製，不需要啟動影片生成。':model?.ready?freevideo?'FreeVideo 自動管理顯存；依所選品質生成原片，再執行黑底透明處理與序列匯出。':'模型可用；完整稿件確認後才會加入生成佇列。':model?.error||'影片模型尚未確認可用，請重新檢查。';
+      const model=selectedModel();
+      $('effectModelHint').textContent=mode==='video'?'匯入影片只執行後製，不需要啟動影片生成。':model?.ready?freevideo?'FreeVideo 自動管理顯存；依所選品質生成原片，再執行黑底透明處理與序列匯出。':dmad?'DMAD H3 使用文字生成，固定 8 步與 FP16 解碼。':'模型可用；完整稿件確認後才會加入生成佇列。':model?.error||'影片模型尚未確認可用，請重新檢查。';
     }
     async function api(url,options={}) {
       const {readTimeoutMs=15000,...requestOptions}=options;
@@ -216,7 +225,10 @@
         if(spec.timing_mode==='retime'&&packet.spec.timing_mode!=='retime')throw new Error('主機尚未載入完整原片變速功能，請完整重啟 Studio 後再試。');
         state.preview=packet;state.previewSignature=snapshot;
         const output=packet.spec,generation=packet.generation||{}, frames=Math.round(Number(output.duration)*Number(output.fps));
-        $('effectReviewSummary').textContent=`${output.source_mode==='video'?`匯入原片：${displayNumber(packet.source_info?.duration)} 秒 · ${packet.source_info?.width||'—'} × ${packet.source_info?.height||'—'}`:`生成原片：${displayNumber(generation.duration??output.source_duration)} 秒 · ${generation.width||'—'} × ${generation.height||'—'} · ${generation.video_model||output.video_model}`}${output.source_mode!=='video'&&(generation.video_model||output.video_model)==='freevideo_vdn_h3'?`\n${freevideoRecipeText(generation.freevideo_quality||output.freevideo_quality||'medium')}`:''}\n${timingSummary(output,output.source_mode==='video'?packet.source_info?.duration:generation.duration??output.source_duration)}\n成品輸出：${output.width} × ${output.height} · ${output.fps} FPS · ${frames} 張 PNG\n${postprocessSummary(output)}\n固定畫布、同一固定點、輸出靜音。${output.timing_mode==='retime'?'完整原片等比例變速；不會提高模型生成速度。':''}`;
+        const model=generation.video_model||output.video_model;
+        const modelLabel=model==='dmad_h3_8step'?'DMAD H3 · 8 步':model;
+        const recipe=model==='freevideo_vdn_h3'?freevideoRecipeText(generation.freevideo_quality||output.freevideo_quality||'medium'):model==='dmad_h3_8step'?'LCM／simple · CFG 1 · 影片／聲音 Shift 12／2 · FP16 解碼':'';
+        $('effectReviewSummary').textContent=`${output.source_mode==='video'?`匯入原片：${displayNumber(packet.source_info?.duration)} 秒 · ${packet.source_info?.width||'—'} × ${packet.source_info?.height||'—'}`:`生成原片：${displayNumber(generation.duration??output.source_duration)} 秒 · ${generation.width||'—'} × ${generation.height||'—'} · ${modelLabel}${recipe?`\n${recipe}`:''}`}\n${timingSummary(output,output.source_mode==='video'?packet.source_info?.duration:generation.duration??output.source_duration)}\n成品輸出：${output.width} × ${output.height} · ${output.fps} FPS · ${frames} 張 PNG\n${postprocessSummary(output)}\n固定畫布、同一固定點、輸出靜音。${output.timing_mode==='retime'?'完整原片等比例變速；不會提高模型生成速度。':''}`;
         const translation=needsOriginalChoice(packet)?'英文整理未完成，目前顯示原文。只有勾選確認使用原文稿後，才會送出。':'';
         $('effectReviewWarnings').textContent=[...(Array.isArray(packet.warnings)?packet.warnings:[]),translation].filter(Boolean).join('\n');
         $('effectReviewPrompt').textContent=packet.prompt||JSON.stringify(packet.spec,null,2);

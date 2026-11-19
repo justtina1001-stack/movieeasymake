@@ -8,6 +8,7 @@ from domain import compile_request
 from generation_review import GenerationReviewStore, GenerationReviewError, prompt_review_item
 from shortfilm import new_project, new_scene, new_shot
 from tests import test_dialogue_compile as fixture
+from video_models import DMAD_H3_LORA_FILENAME, VIDEO_MODEL_DMAD
 
 
 class GenerationReviewStoreTests(unittest.TestCase):
@@ -63,6 +64,32 @@ class GenerationReviewStoreTests(unittest.TestCase):
 
 
 class GenerationReviewAPITests(fixture.DialogueSubmissionAPITests):
+    async def test_dmad_confirmed_submission_checks_long_duration_before_queueing(self):
+        source = fixture.request_payload("The toy robot raises an arm.", video_model=VIDEO_MODEL_DMAD, duration=15)
+        inventory = {key: True for key in (VIDEO_MODEL_DMAD, "fl2va", "text_encoder", "audio_vae", "video_vae_fp16",
+                                           "dmad_h3_nodes_ready", "dmad_h3_memory_node_ready")}
+        async def model_inventory():
+            return inventory
+
+        with patch.object(self.app["comfy"], "model_inventory", new=model_inventory):
+            preview = await self.preview(source)
+            self.assertEqual((preview["steps"], preview["sampler_name"], preview["scheduler"]), (8, "lcm", "simple"))
+            self.assertEqual((preview["shift_video"], preview["shift_audio"]), (12, 2))
+            self.assertEqual(preview["model_adapter"], DMAD_H3_LORA_FILENAME)
+            submitted = {**preview["prepared_payload"], "review_receipt": preview["review_receipt"]}
+            with patch.object(self.app["jobs"], "create", return_value={"id": "a" * 32, "status": "queued"}) as create:
+                inventory["dmad_h3_memory_node_ready"] = False
+                rejected = await self.client.post("/api/render", json=submitted)
+                self.assertEqual(rejected.status, 400, await rejected.text())
+                self.assertIn("省顯存節點", (await rejected.json())["error"])
+                create.assert_not_called()
+                inventory["dmad_h3_memory_node_ready"] = True
+                accepted = await self.client.post("/api/render", json=submitted)
+                self.assertEqual(accepted.status, 202, await accepted.text())
+                frozen, _ = create.call_args.args
+                self.assertEqual((frozen.prompt, frozen.model_adapter, frozen.shift_audio),
+                                 (preview["prompt"], DMAD_H3_LORA_FILENAME, 2))
+
     async def test_pika_confirmed_submission_keeps_preview_adapter_and_exact_schedule(self):
         source = fixture.request_payload("The toy robot raises an arm.", video_model="pika_h3_flex")
         preview = await self.preview(source)

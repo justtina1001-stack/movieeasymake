@@ -19,6 +19,8 @@ import aiohttp
 
 from domain import TURBO_LORA_CANDIDATES, VIDEO_VAE_FILENAMES
 from video_models import (FASTH3_FILENAME, FASTH3_SIZE, VIDEO_MODEL_FAST, PIKA_LORA_FILENAMES,
+                          DMAD_H3_LORA_FILENAME, DMAD_H3_LORA_SIZE, VIDEO_MODEL_DMAD,
+                          dmad_h3_node_support, dmad_h3_memory_node_support,
                           PIKA_LORA_SIZE, REF_PATCH_FILENAME, REF_PATCH_SIZE, blackwell_device,
                           fasth3_node_support, input_choices, pika_node_support, ref_patch_node_support,
                           freevideo_node_support, freevideo_preview_node_support)
@@ -211,6 +213,7 @@ class ComfyClient:
                for precision, filename in VIDEO_VAE_FILENAMES.items()},
             "audio_vae": ("VAELoader", "vae_name", "minimax_h3_audio_vae_fp32.safetensors"),
             VIDEO_MODEL_FAST: ("UNETLoader", "unet_name", FASTH3_FILENAME),
+            VIDEO_MODEL_DMAD: ("LoraLoaderModelOnly", "lora_name", DMAD_H3_LORA_FILENAME),
             **{f"pika_{family}": ("LoraLoaderModelOnly", "lora_name", filename)
                for family, filename in PIKA_LORA_FILENAMES.items()},
         }
@@ -220,13 +223,15 @@ class ComfyClient:
                        "h3_sla_attention": False, "h3_sigma_shift": False,
                        "video_vae_int8_supported": False, "fasth3_blackwell": False,
                        "fasth3_core_supported": False, "fasth3_nodes_ready": False,
-                       "pika_nodes_ready": False, "ref_patch_nodes_ready": False,
+                        "pika_nodes_ready": False, "ref_patch_nodes_ready": False, "dmad_h3_nodes_ready": False,
+                        "dmad_h3_memory_node_ready": False,
                        "freevideo_nodes_ready": False, "freevideo_runtime_ready": False,
                        "freevideo_preview_supported": False})
         capability_nodes = (
             "H3MemoryOptimization", "H3SparseAttention", "BlockSparseAttention", "MiniMaxH3SigmaShift",
             "MiniMaxH3ImageToVideo", "MiniMaxH3ReferenceToVideo", "MiniMaxH3AddGuide",
             "ManualSigmas", "KSamplerSelect", "MiniMaxH3RefPatchLoader",
+            "BasicScheduler", "BasicGuider", "SamplerCustomAdvanced",
             "FreeVideoGenerate", "FreeVideoMedia", "SaveVideo",
         )
         nodes = tuple(dict.fromkeys([*(entry[0] for entry in expected.values()), *capability_nodes]))
@@ -260,6 +265,8 @@ class ComfyClient:
         result["h3_optimizations"] = result["h3_memory_optimization"] and bool(schemas["H3SparseAttention"])
         result["h3_sigma_shift"] = bool(schemas["MiniMaxH3SigmaShift"])
         result["fasth3_nodes_ready"] = fasth3_node_support(schemas)
+        result["dmad_h3_nodes_ready"] = dmad_h3_node_support(schemas)
+        result["dmad_h3_memory_node_ready"] = dmad_h3_memory_node_support(schemas)
         result["pika_nodes_ready"] = pika_node_support(schemas)
         result["ref_patch_nodes_ready"] = ref_patch_node_support(schemas)
         result["freevideo_nodes_ready"] = freevideo_node_support(schemas)
@@ -300,6 +307,12 @@ class ComfyClient:
             and "keep_percent" in option.get("inputs", {}).get("required", {})
             for option in options
         )
+        if self.mode == "local" and result[VIDEO_MODEL_DMAD]:
+            adapter = self.comfy_dir / "models" / "loras" / DMAD_H3_LORA_FILENAME
+            try:
+                result[VIDEO_MODEL_DMAD] = adapter.is_file() and adapter.stat().st_size == DMAD_H3_LORA_SIZE
+            except OSError:
+                result[VIDEO_MODEL_DMAD] = False
         stats = None
         try:
             stats = await self.system_stats()

@@ -69,6 +69,35 @@ test('unsupported FreeVideo exact image guides stop before translation or render
   assert.deepEqual(c.calls.map(item=>item.url),['/api/compile']);
 });
 
+test('DMAD rejects media conditioning and unavailable long-duration support before preparing the prompt', async () => {
+  const { c, element } = fixture();
+  const model = 'dmad_h3_8step';
+  element('#videoModel').value = model;
+  c.input.video_model = model;
+  c.compiled.prepared_payload.video_model = model;
+  c.videoModelSupported = true;
+  const profile = { id: model, ready: true, mode_ready: { t2v: true }, dmad_h3_long_duration_supported: false };
+  c.videoModelProfiles = [profile];
+  c.state.mode = 'fl2va';
+  await c.renderVideo();
+  assert.match(c.messages.at(-1), /僅支援文字生影片/);
+  c.state.mode = 't2v';
+  c.state.storyboards = [{ id: 'shot', image: { id: 'preserved' } }];
+  await c.compilePreview();
+  assert.match(c.messages.at(-1), /分鏡有圖片/);
+  assert.equal(c.state.storyboards[0].image.id, 'preserved');
+  c.state.storyboards[0].image = null;
+  element('#duration').value = '5.5';
+  await c.renderVideo();
+  assert.match(c.messages.at(-1), /記憶體最佳化節點/);
+  assert.equal(c.calls.length, 0);
+  assert.equal(element('#duration').value, '5.5');
+  profile.dmad_h3_long_duration_supported = true;
+  await c.renderVideo();
+  assert.deepEqual(c.calls.map(item => item.url), ['/api/compile', '/api/render']);
+  assert.equal(c.calls[1].payload.video_model, model);
+});
+
 test('changing seed or creative inputs requires a new exact compilation', async () => {
   const { c } = fixture();
   await c.compilePreview();

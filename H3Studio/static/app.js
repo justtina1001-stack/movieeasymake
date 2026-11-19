@@ -1116,7 +1116,7 @@ function renderLoraPanels() {
     const panel = $(`#${id}`);
     if (!panel) continue;
     const model = scope === "sf" ? activeShortFilmProject()?.video_model : $("#videoModel")?.value;
-    if (["fasth3_omni_nvfp4", "pika_h3_flex", "h3_ref_patch", "freevideo_vdn_h3"].includes(model)) {
+    if (["fasth3_omni_nvfp4", "pika_h3_flex", "h3_ref_patch", "freevideo_vdn_h3", "dmad_h3_8step"].includes(model)) {
       panel.innerHTML = '<p class="field-help">所選模型使用專用生成流程，暫不疊加自訂 LoRA；原本選擇已保留，切回 H3 可繼續使用。</p>';
       continue;
     }
@@ -1155,7 +1155,7 @@ function renderBuiltinLoraHelp() {
     const container = $(`#${id}`);
     if (!container) continue;
     const model = id === "sfBuiltinLoraHelp" ? activeShortFilmProject()?.video_model : $("#videoModel")?.value;
-    if (["fasth3_omni_nvfp4", "pika_h3_flex", "h3_ref_patch", "freevideo_vdn_h3"].includes(model)) { container.innerHTML = "所選模型使用專用生成流程，不另載入 H3 Turbo LoRA。"; continue; }
+    if (["fasth3_omni_nvfp4", "pika_h3_flex", "h3_ref_patch", "freevideo_vdn_h3", "dmad_h3_8step"].includes(model)) { container.innerHTML = "所選模型使用專用生成流程，不另載入 H3 Turbo LoRA。"; continue; }
     const items = loraCatalog?.builtin_items || [];
     container.innerHTML = items.length
       ? `<details class="lora-catalog"><summary>生成品質的內建加速 LoRA · ${items.length} 個版本</summary><p>由「生成品質」選項管理，無須在自訂 LoRA 重複加入。</p><div class="lora-catalog-list">${items.map(item=>H3LoraHelp.html(item)).join("")}</div></details>`
@@ -1248,7 +1248,7 @@ function setVideoSeedAuto(enabled, persist = true) {
 function currentSettings() {
   const model = $("#videoModel")?.value || "h3";
   const freevideoQuality = $("#freevideoQuality")?.value || "medium";
-  const fixed = { fasth3_omni_nvfp4: { steps: 8, scheduler: "simple" }, pika_h3_flex: { steps: 6, scheduler: "manual" }, h3_ref_patch: { steps: 20, scheduler: "simple" }, freevideo_vdn_h3: { steps: ({ light: 8, medium: 8, high: 16, max: 20 })[freevideoQuality] || 8, scheduler: "simple" } }[model];
+  const fixed = { fasth3_omni_nvfp4: { steps: 8, scheduler: "simple" }, pika_h3_flex: { steps: 6, scheduler: "manual" }, h3_ref_patch: { steps: 20, scheduler: "simple" }, freevideo_vdn_h3: { steps: ({ light: 8, medium: 8, high: 16, max: 20 })[freevideoQuality] || 8, scheduler: "simple" }, dmad_h3_8step: { steps: 8, scheduler: "simple" } }[model];
   return {
     video_model: model,
     freevideo_quality: freevideoQuality,
@@ -1264,7 +1264,7 @@ function currentSettings() {
     scheduler: fixed ? fixed.scheduler : $("#scheduler").value,
     ref_image_size: fixed ? "match" : $("#refImageSize").value,
     quality_mode: fixed ? "native" : $("#qualityMode").value,
-    video_vae: model === "freevideo_vdn_h3" ? "auto" : $("#videoVae").value || "auto",
+    video_vae: ["freevideo_vdn_h3", "dmad_h3_8step"].includes(model) ? "auto" : $("#videoVae").value || "auto",
     memory_optimization: fixed ? false : $("#memoryOptimization").checked,
     keyframe_fit: $("#keyframeFit").value,
     motion_profile: $("#motionProfile").value,
@@ -1307,7 +1307,7 @@ function restoreForm() {
     prompt: form.prompt,
     jobName: form.job_name,
   })) {
-    if (id === "videoModel" && !["h3", "fasth3_omni_nvfp4", "pika_h3_flex", "h3_ref_patch", "freevideo_vdn_h3"].includes(value) && !Array.from($("#videoModel").options).some(option => option.value === String(value))) {
+    if (id === "videoModel" && !["h3", "fasth3_omni_nvfp4", "pika_h3_flex", "h3_ref_patch", "freevideo_vdn_h3", "dmad_h3_8step"].includes(value) && !Array.from($("#videoModel").options).some(option => option.value === String(value))) {
       $("#videoModel").add(new Option(`不支援的影片模型：${String(value)}`, String(value)));
     }
     if (value !== undefined && $(`#${id}`)) $(`#${id}`).value = value;
@@ -1364,7 +1364,11 @@ function qualityModeCompatible(qualityMode, referenceMode) {
 
 function videoModelSelectionError(selection, mode = null) {
   selection ||= "h3";
-  if (!["h3", "fasth3_omni_nvfp4", "pika_h3_flex", "h3_ref_patch", "freevideo_vdn_h3"].includes(selection)) return "這份設定使用尚未支援的影片模型；原模型選擇已保留，請明確選擇清單中的模型後再生成。";
+  if (!["h3", "fasth3_omni_nvfp4", "pika_h3_flex", "h3_ref_patch", "freevideo_vdn_h3", "dmad_h3_8step"].includes(selection)) return "這份設定使用尚未支援的影片模型；原模型選擇已保留，請明確選擇清單中的模型後再生成。";
+  if (selection === "dmad_h3_8step" && mode) {
+    if (mode !== "t2v") return "DMAD H3 僅支援文字生影片。請切換生成方式或選擇支援目前素材的模型。";
+    if ((state.storyboards || []).some(shot => shot.image)) return "DMAD H3 支援文字分鏡。這份分鏡有圖片，請移除分鏡圖或切換影片模型。";
+  }
   if (selection === "h3_ref_patch" && mode && !["r2v", "replace", "popup_panel", "mg_animation"].includes(mode)) return "Ref Patch 僅支援多模態參考、角色替換、面板與 MG；原選擇已保留，請切換生成方式或影片模型。";
   if (selection === "freevideo_vdn_h3" && mode) {
     const referenceImagesAllowed = ["r2v", "mg_animation"].includes(mode);
@@ -1375,6 +1379,7 @@ function videoModelSelectionError(selection, mode = null) {
   const profile = videoModelProfiles.find(item => item.id === selection);
   if (!profile) return "目前主機未提供所選影片模型；選擇已保留，請檢查模型設定。";
   if (!profile.ready) return profile.error || "所選影片模型尚未就緒，請先在 GPU 主機安裝模型並確認顯卡支援。";
+  if (selection === "dmad_h3_8step" && mode === "t2v" && Math.round(Number($("#duration").value) * 24) > 124 && profile.dmad_h3_long_duration_supported !== true) return "目前引擎的 DMAD H3 支援 5 秒；更長的影片需要作者的記憶體最佳化節點。請將原片長度調為 5 秒或切換影片模型。";
   if (mode && profile.mode_ready && profile.mode_ready[mode] !== true) return profile.error || "所選影片模型的此生成方式尚未就緒。";
   if (mode && Array.isArray(profile.modes) && !profile.modes.includes(mode)) return "所選影片模型尚未驗證此生成方式，請切換 H3。";
   return "";
@@ -1383,6 +1388,7 @@ function videoModelSelectionError(selection, mode = null) {
 function videoModelHint(selection) {
   const error = videoModelSelectionError(selection);
   if (!error && selection === "freevideo_vdn_h3") return "FreeVideo／VDN-H3 已就緒；自動管理顯存與解碼。多模態參考仍屬實驗，角色外觀、聲線與嘴型需檢查生成結果。";
+  if (!error && selection === "dmad_h3_8step") return "DMAD H3 已就緒。支援文字生影片，採用固定 8 步與 FP16 解碼。";
   return error || ({ h3: "使用原有 H3，可選擇原生品質或 Turbo；各項 H3 設定會保留。", fasth3_omni_nvfp4: "FastH3-Omni NVFP4 已就緒 · 試用；固定 8 步，不疊加 H3 Turbo、額外 LoRA 或 H3 省顯存。速度與畫質依鏡頭而定。", pika_h3_flex: "Pika H3 Flex 已就緒；固定 6 步及作者專用時間表，不疊加其他 LoRA 或省顯存 patch。建議先以短片比較人物與動作。", h3_ref_patch: "實驗性 FL2VA + Ref Patch 已就緒；限多模態參考方式，固定原生 20 步，暫不疊加 Turbo、自訂 LoRA 或省顯存 patch。" }[selection || "h3"] || "");
 }
 
@@ -1498,10 +1504,12 @@ function syncQualityMode(width, height) {
   const referenceMode = isReferenceMode();
   const model = $("#videoModel")?.value || "h3";
   const freevideo = model === "freevideo_vdn_h3";
+  const dmad = model === "dmad_h3_8step";
   $("#freevideoQualityWrap")?.classList?.toggle("hidden", !freevideo);
   $("#freevideoPreviewFirstWrap")?.classList?.toggle("hidden", !freevideo);
-  for (const id of ["h3QualityWrap", "qualityBuiltinLoraHelp", "nativeSamplingWrap", "videoVaeWrap", "memoryOptimizationWrap"]) $(`#${id}`)?.classList?.toggle("hidden", freevideo);
-  $("#videoVae").disabled = freevideo;
+  for (const id of ["h3QualityWrap", "qualityBuiltinLoraHelp"]) $(`#${id}`)?.classList?.toggle("hidden", freevideo);
+  for (const id of ["nativeSamplingWrap", "videoVaeWrap", "memoryOptimizationWrap"]) $(`#${id}`)?.classList?.toggle("hidden", freevideo || dmad);
+  $("#videoVae").disabled = freevideo || dmad;
   if (freevideo) {
     select.disabled = true;
     select.value = "native";
@@ -1522,7 +1530,7 @@ function syncQualityMode(width, height) {
     $("#memoryOptimizationHint").textContent = "FreeVideo 自動管理顯存，原本 H3 的解碼與省顯存設定已保留。";
     return;
   }
-  const fixed = { fasth3_omni_nvfp4: { steps: 8, scheduler: "simple", title: "FastH3-Omni · 固定 8 步" }, pika_h3_flex: { steps: 6, scheduler: "manual", title: "Pika H3 Flex · 固定 6 步" }, h3_ref_patch: { steps: 20, scheduler: "simple", title: "FL2VA + Ref Patch · 原生 20 步" } }[model];
+  const fixed = { fasth3_omni_nvfp4: { steps: 8, scheduler: "simple", title: "FastH3-Omni · 固定 8 步" }, pika_h3_flex: { steps: 6, scheduler: "manual", title: "Pika H3 Flex · 固定 6 步" }, h3_ref_patch: { steps: 20, scheduler: "simple", title: "FL2VA + Ref Patch · 原生 20 步" }, dmad_h3_8step: { steps: 8, scheduler: "simple", title: "DMAD H3 · 固定 8 步" } }[model];
   select.disabled = Boolean(fixed);
   if (fixed) {
     select.value = "native";
@@ -1532,7 +1540,7 @@ function syncQualityMode(width, height) {
     for (const id of ["steps", "scheduler", "refImageSize", "memoryOptimization"]) $(`#${id}`).disabled = true;
     $("#memoryOptimization").checked = false;
     $("#qualityModeTitle").textContent = fixed.title;
-    $("#qualityModeHint").textContent = model === "pika_h3_flex" ? "使用作者專用的 LCM 六步時間表與對應參考／首尾模型；原本 H3 品質與採樣設定已保留。" : model === "h3_ref_patch" ? "實驗性參考流程：FL2VA 底模搭配 Ref Patch，僅支援多模態參考類型；原本 H3 設定已保留。" : "使用 FastH3 的固定生成設定；原本 H3 品質與採樣設定已保留。";
+    $("#qualityModeHint").textContent = dmad ? "使用作者的 8 步蒸餾權重、LCM／simple、CFG 1、影片／聲音 Shift 12／2 與 FP16 解碼。" : model === "pika_h3_flex" ? "使用作者專用的 LCM 六步時間表與對應參考／首尾模型；原本 H3 品質與採樣設定已保留。" : model === "h3_ref_patch" ? "實驗性參考流程：FL2VA 底模搭配 Ref Patch，僅支援多模態參考類型；原本 H3 設定已保留。" : "使用 FastH3 的固定生成設定；原本 H3 品質與採樣設定已保留。";
     $("#memoryOptimizationHint").textContent = "此專用流程暫不疊加 H3 記憶體最佳化；原本 H3 設定已保留。";
     return;
   }
@@ -1645,6 +1653,7 @@ function lockedReferenceIds() {
 }
 
 function assetCount() {
+  if (state.mode === "t2v" && $("#videoModel")?.value === "dmad_h3_8step") return state.storyboards.filter(shot => shot.image).length;
   if (state.mode === "replace") return state.replacement.images.length + state.replacement.sourceImages.length + (state.replacement.video ? 1 : 0);
   if (state.mode === "symbol_loop") return state.symbolLoop.preparedAsset ? 1 : 0;
   let count = 0;
@@ -1989,8 +1998,10 @@ function renderMgAnimation() {
 
 function renderStoryboards() {
   const list = $("#storyboardList");
-  const freevideo = $("#videoModel")?.value === "freevideo_vdn_h3";
-  $("#storyboardHint").textContent = freevideo
+  const model = $("#videoModel")?.value;
+  const freevideo = model === "freevideo_vdn_h3";
+  const dmad = model === "dmad_h3_8step";
+  $("#storyboardHint").textContent = dmad ? "DMAD H3 支援文字分鏡；使用分鏡圖時請切換影片模型。" : freevideo
     ? "FreeVideo 文字分鏡可用；多模態模式的圖片只作構圖參考。需要精確錨定畫面時請切回 H3。"
     : ["r2v", "mg_animation"].includes(state.mode) ? "圖片可選柔性構圖參考，或用官方 Guide 精確錨定在本段開始" : "分鏡圖片會用官方 Guide 精確錨定在本段開始時間";
   $("#storyboardEmpty").classList.toggle("hidden", state.storyboards.length > 0);
@@ -2016,10 +2027,10 @@ function renderStoryboards() {
           <label class="wide-field">聲音與音樂<input data-shot-field="sound" value="${escapeHtml(shot.sound)}" placeholder="腳步聲、風聲、低沉配樂"></label>
         </div>
         <div class="shot-guide">
-          <div class="shot-image ${shot.image ? "has-image" : ""}" data-shot-action="image" style="${shot.image ? `background-image:url('${shot.image.url}')` : ""}">${shot.image ? "已加入" : "＋ 分鏡圖"}</div>
+          ${!dmad || shot.image ? `<div class="shot-image ${shot.image ? "has-image" : ""}" ${dmad ? "" : `data-shot-action="image"`} style="${shot.image ? `background-image:url('${shot.image.url}')` : ""}">${shot.image ? "已加入" : "＋ 分鏡圖"}</div>` : ""}
           ${shot.image ? `<button class="shot-image-remove" data-shot-action="remove-image" title="移除分鏡圖" type="button">×</button>` : ""}
-          <label>圖片用途<select data-shot-field="guideMode" ${freevideo && !softReferenceAllowed ? "disabled" : ""}>${guideOptions}</select></label>
-          <small>${freevideo && guideMode === "exact" ? "FreeVideo 不支援精確錨定，請切回 H3；原分鏡設定保留。" : guideMode === "exact" ? `鎖定 ${start.toFixed(3)} 秒畫面` : "作為柔性構圖參考"}</small>
+          ${dmad ? "" : `<label>圖片用途<select data-shot-field="guideMode" ${freevideo && !softReferenceAllowed ? "disabled" : ""}>${guideOptions}</select></label>
+          <small>${freevideo && guideMode === "exact" ? "FreeVideo 不支援精確錨定，請切回 H3；原分鏡設定保留。" : guideMode === "exact" ? `鎖定 ${start.toFixed(3)} 秒畫面` : "作為柔性構圖參考"}</small>`}
           <button class="delete-button" data-shot-action="delete" title="刪除鏡頭" type="button">×</button>
         </div>
       </article>
@@ -2029,6 +2040,7 @@ function renderStoryboards() {
 
 function collectPayload() {
   const form = currentSettings();
+  const dmadText = form.video_model === "dmad_h3_8step" && state.mode === "t2v";
   const references = state.mode === "replace" ? [{
     alias: state.replacement.alias.trim(),
     type: "character",
@@ -2038,7 +2050,7 @@ function collectPayload() {
     video_use_audio: Boolean(state.replacement.video && state.replacement.videoUseAudio),
     audio_asset_id: null,
     voice_mode: "timbre",
-  }] : activeReferences().map(item => ({
+  }] : (dmadText ? [] : activeReferences()).map(item => ({
     alias: item.alias.trim(),
     type: item.type,
     description: item.description.trim(),
@@ -2055,7 +2067,7 @@ function collectPayload() {
       ? state.continuation.lastFrame?.id || null
       : state.mode === "symbol_loop"
         ? state.symbolLoop.preparedAsset?.id || null
-        : state.firstImage?.id || null,
+        : dmadText ? null : state.firstImage?.id || null,
     last_image_asset_id: state.mode === "symbol_loop"
       ? state.symbolLoop.preparedAsset?.id || null
       : state.mode === "fl2va" ? state.lastImage?.id || null : null,
@@ -2188,9 +2200,10 @@ function chooseGenerationOriginal() {
 }
 
 function generationReviewPromptText(compiled, payload = {}) {
-  const model = ({ h3: "MiniMax H3", fasth3_omni_nvfp4: "FastH3-Omni NVFP4", pika_h3_flex: "Pika H3 Flex", h3_ref_patch: "H3 FL2VA + Ref Patch", freevideo_vdn_h3: "FreeVideo／VDN-H3" })[compiled.video_model || payload.video_model || "h3"] || "未知影片模型";
+  const selection = compiled.video_model || payload.video_model || "h3";
+  const model = ({ h3: "MiniMax H3", fasth3_omni_nvfp4: "FastH3-Omni NVFP4", pika_h3_flex: "Pika H3 Flex", h3_ref_patch: "H3 FL2VA + Ref Patch", freevideo_vdn_h3: "FreeVideo／VDN-H3", dmad_h3_8step: "DMAD H3 · 8 步" })[selection] || "未知影片模型";
   const quality = compiled.quality_mode || payload.quality_mode || "native";
-  const freevideo = (compiled.video_model || payload.video_model) === "freevideo_vdn_h3";
+  const freevideo = selection === "freevideo_vdn_h3";
   const freevideoPreview = freevideo && compiled.freevideo_preview_first === true;
   const freevideoRefinement = freevideo && compiled.freevideo_stage === "refinement";
   const staged = freevideoPreview || freevideoRefinement;
@@ -2199,6 +2212,7 @@ function generationReviewPromptText(compiled, payload = {}) {
   const stepsLabel = freevideoPreview ? "8 步（第一階段預覽）" : freevideoRefinement ? "3 步（接續精修）" : freevideo ? ({ light: "8＋3 步（兩階段）", medium: "8＋3 步（兩階段）", high: "16 步（單階段）", max: "20 步（單階段）" })[freevideoQuality] || "依 FreeVideo 品質設定" : `${compiled.steps ?? payload.steps ?? "依模型設定"}${Number.isFinite(compiled.steps ?? payload.steps) ? " 步" : ""}`;
   const adapter = compiled.model_adapter || compiled.turbo_lora;
   const settings = [`模型：${model}`, `生成品質：${staged ? "FreeVideo 共用兩階段設定" : qualityLabel}`, `採樣步數：${stepsLabel}`, ...(freevideo && !staged && ["light", "medium"].includes(freevideoQuality) ? ["品質提醒：小尺寸的 Light／Medium 可能使用相同計畫，實際尺寸依作者保護規則調整，不保證品質或速度差異。"] : []), ...(adapter ? [`內建組件：${String(adapter).split(/[\\/]/).pop()}`] : []), ...(compiled.scheduler === "manual" ? ["時間表：作者專用設定"] : []), `片長：${compiled.actual_duration ?? compiled.duration ?? payload.duration ?? "依設定"} 秒`, `${staged ? "精修成品尺寸" : "尺寸"}：${compiled.width || "?"} × ${compiled.height || "?"}`, `Seed：${compiled.seed ?? payload.seed ?? "依保存設定"}`];
+  if (selection === "dmad_h3_8step") settings.splice(3, 0, "採樣設定：LCM／simple · CFG 1 · 影片／聲音 Shift 12／2 · FP16 解碼");
   const mapping = Array.isArray(compiled.mapping) ? compiled.mapping : [];
   const warnings = Array.isArray(compiled.warnings) ? compiled.warnings : [];
   const materials = mapping.map(item => `${item.alias || "參考素材"} → ${[item.subject_tag, ...(item.picture_tags || []), ...(item.video_tags || []), ...(item.video_audio_tags || []), item.audio_tag].filter(Boolean).join("、") || "文字設定"}`);
@@ -2737,7 +2751,7 @@ function originalGenerationRequest(request) {
 async function applyJobRecipe(jobId) {
   const recipe = await loadJobRecipe(jobId);
   const raw = originalGenerationRequest(recipe.request || {});
-  if (raw.video_model && !["h3", "fasth3_omni_nvfp4", "pika_h3_flex", "h3_ref_patch", "freevideo_vdn_h3"].includes(raw.video_model)) throw new Error("這筆紀錄使用尚未支援的影片模型；未套用設定，請更新 Studio 或選擇其他紀錄。");
+  if (raw.video_model && !["h3", "fasth3_omni_nvfp4", "pika_h3_flex", "h3_ref_patch", "freevideo_vdn_h3", "dmad_h3_8step"].includes(raw.video_model)) throw new Error("這筆紀錄使用尚未支援的影片模型；未套用設定，請更新 Studio 或選擇其他紀錄。");
   const previousModel = $("#videoModel")?.value || state.form?.video_model || "h3";
   if (previousModel === "h3" && (raw.video_model || "h3") !== "h3") rememberH3ModelSettings();
   const assets = recipe.assets || {};
@@ -3035,7 +3049,7 @@ async function loadJobsPage(request, force) {
       const previewSize = Number.isInteger(job.freevideo_preview_width) && Number.isInteger(job.freevideo_preview_height)
         ? `${job.freevideo_preview_width}×${job.freevideo_preview_height}` : "";
       const fallbackName = `${modeLabels[job.mode] || job.mode} · ${previewSize || `${job.width}×${job.height}`}`;
-      const modelLabel = ({ h3: "MiniMax H3", fasth3_omni_nvfp4: "FastH3-Omni NVFP4", pika_h3_flex: "Pika H3 Flex", h3_ref_patch: "H3 FL2VA + Ref Patch", freevideo_vdn_h3: "FreeVideo／VDN-H3" })[job.video_model || "h3"] || "未知影片模型";
+      const modelLabel = ({ h3: "MiniMax H3", fasth3_omni_nvfp4: "FastH3-Omni NVFP4", pika_h3_flex: "Pika H3 Flex", h3_ref_patch: "H3 FL2VA + Ref Patch", freevideo_vdn_h3: "FreeVideo／VDN-H3", dmad_h3_8step: "DMAD H3 · 8 步" })[job.video_model || "h3"] || "未知影片模型";
       const title = job.name || fallbackName;
       const executionLabel = jobExecutionLabel(job);
       const batchLabel = job.batch_type === "replace_long" ? ` · 完整長片 ${job.segments?.length || 0} 段` : preview ? " · 第一階段預覽" : refinement ? " · 接續精修" : "";
@@ -3432,7 +3446,7 @@ function scheduleShortFilmSave(project = activeShortFilmProject()) {
 
 function shortFilmModelSaveError(project, returned = null) {
   const selection = project?.video_model || "h3";
-  if (!["h3", "fasth3_omni_nvfp4", "pika_h3_flex", "h3_ref_patch", "freevideo_vdn_h3"].includes(selection)) return "尚未支援這份草稿的影片模型，原選擇已保留；請明確選擇清單中的模型。";
+  if (!["h3", "fasth3_omni_nvfp4", "pika_h3_flex", "h3_ref_patch", "freevideo_vdn_h3", "dmad_h3_8step"].includes(selection)) return "尚未支援這份草稿的影片模型，原選擇已保留；請明確選擇清單中的模型。";
   if (selection !== "h3" && !videoModelSupported) return "主機尚未確認支援所選模型儲存，請重新啟動更新後的 Studio，再重新檢查；模型選擇與草稿已保留。";
   if (returned && (returned.video_model || "h3") !== selection) return "主機未完整保存影片模型，原模型選擇與瀏覽器草稿已保留；請更新主機並重新檢查。";
   return "";
@@ -3658,6 +3672,10 @@ function shortFilmBatchBlockers(project) {
     const usage = shortFilmShotReferenceUsage(project, shot);
     if (!shot.action?.trim()) return [`${label} 尚未填寫可見動作。`];
     if (shot.continue_previous && index === 0) return [`${label} 是第一鏡，沒有上一鏡尾幀。`];
+    if (project.video_model === "dmad_h3_8step") {
+      const error = shortFilmDmadShotError(usage, shot.duration);
+      if (error) return [`${label}：${error}`];
+    }
     if (usage.assetCount > 9 || usage.imageCount > 9 || usage.audioCount > 3) return [`${label} 超過素材上限：${usage.assetCount}/9 項、圖片 ${usage.imageCount}/9 張（含尾幀）、聲音 ${usage.audioCount}/3 段。`];
     return [];
   });
@@ -3780,7 +3798,11 @@ function shortFilmWarnings(project) {
     if (usage.assetCount > 9) warnings.push(`${label} 引用 ${usage.assetCount} 項素材，超過每鏡頭 9 項上限。`);
     const referenceMode = shortFilmShotUsesReferenceMode(project, shot);
     if (project.video_model === "h3_ref_patch" && !referenceMode) warnings.push(`${label} 沒有可用參考素材；Ref Patch 不支援純文字鏡頭，請提供參考圖或切換影片模型。`);
-    const fixedModel = ["fasth3_omni_nvfp4", "pika_h3_flex", "h3_ref_patch", "freevideo_vdn_h3"].includes(project.video_model);
+    if (project.video_model === "dmad_h3_8step") {
+      const error = shortFilmDmadShotError(usage, shot.duration);
+      if (error) warnings.push(`${label}：${error}`);
+    }
+    const fixedModel = ["fasth3_omni_nvfp4", "pika_h3_flex", "h3_ref_patch", "freevideo_vdn_h3", "dmad_h3_8step"].includes(project.video_model);
     const compatible = fixedModel || qualityModeCompatible(project.quality_mode, referenceMode);
     if (!compatible) warnings.push(`${label} 使用${referenceMode ? "素材參考（Ref2VA）" : "文生／首尾（FL2VA）"}模型，與全片所選品質不相容；本鏡頭會改用 Turbo 快速預覽。若不希望自動適配，請改選全片共用的原生品質。`);
     const effectiveQuality = fixedModel ? "native" : compatible ? project.quality_mode : "turbo";
@@ -3798,13 +3820,22 @@ function shortFilmShotUsesReferenceMode(project, shot) {
   return (project.assets || []).some(asset => selection.selectedIds.has(asset.id) && ((asset.image_asset_ids || []).length || asset.audio_asset_id));
 }
 
+function shortFilmDmadShotError(usage, duration) {
+  if (usage.imageCount || usage.audioCount) return "DMAD H3 僅支援文字鏡頭。請調整參考圖片、參考聲音或續接尾幀，或切換影片模型。";
+  const profile = videoModelProfiles.find(item => item.id === "dmad_h3_8step");
+  if (Math.round(Number(duration) * 24) > 124 && profile?.ready && profile.dmad_h3_long_duration_supported !== true) return "目前引擎的 DMAD H3 支援 5 秒；更長的鏡頭需要作者的記憶體最佳化節點。";
+  return "";
+}
+
 function syncShortFilmAcceleration() {
   const project = activeShortFilmProject();
   if (!project) return;
   const freevideo = project.video_model === "freevideo_vdn_h3";
+  const dmad = project.video_model === "dmad_h3_8step";
   $("#sfFreevideoQualityWrap")?.classList?.toggle("hidden", !freevideo);
-  for (const id of ["sfH3QualityWrap", "sfQualityHint", "sfBuiltinLoraHelp", "sfVideoVaeWrap", "sfMemoryOptimizationWrap"]) $(`#${id}`)?.classList?.toggle("hidden", freevideo);
-  $("#sfVideoVae").disabled = freevideo;
+  $("#sfQualityHint")?.classList?.toggle("hidden", freevideo);
+  for (const id of ["sfH3QualityWrap", "sfBuiltinLoraHelp", "sfVideoVaeWrap", "sfMemoryOptimizationWrap"]) $(`#${id}`)?.classList?.toggle("hidden", freevideo || dmad);
+  $("#sfVideoVae").disabled = freevideo || dmad;
   if (freevideo) {
     $("#sfQuality").disabled = true;
     $("#sfQuality").value = "native";
@@ -3816,13 +3847,13 @@ function syncShortFilmAcceleration() {
     $("#sfMemoryOptimizationHint").textContent = "FreeVideo 自動管理顯存與解碼；切回 H3 會恢復原選擇。";
     return;
   }
-  const fixed = { fasth3_omni_nvfp4: { label: "FastH3", steps: 8 }, pika_h3_flex: { label: "Pika H3 Flex", steps: 6 }, h3_ref_patch: { label: "H3 Ref Patch", steps: 20 } }[project.video_model];
+  const fixed = { fasth3_omni_nvfp4: { label: "FastH3", steps: 8 }, pika_h3_flex: { label: "Pika H3 Flex", steps: 6 }, h3_ref_patch: { label: "H3 Ref Patch", steps: 20 }, dmad_h3_8step: { label: "DMAD H3", steps: 8 } }[project.video_model];
   $("#sfQuality").disabled = Boolean(fixed);
   if (fixed) {
     $("#sfQuality").value = "native";
     $("#sfMemoryOptimization").disabled = true;
     $("#sfMemoryOptimization").checked = false;
-    $("#sfQualityHint").textContent = `${fixed.label}：每鏡使用專用 ${fixed.steps} 步設定，不另套 H3 Turbo 或自訂 LoRA；專案原本的 H3 設定已保留。${project.video_model === "h3_ref_patch" ? "每鏡需有參考素材，純文字鏡頭會提示修正。" : ""}`;
+    $("#sfQualityHint").textContent = dmad ? "每個文字鏡頭採用 DMAD H3 固定 8 步、LCM／simple 與 FP16 解碼。" : `${fixed.label}：每鏡使用專用 ${fixed.steps} 步設定，不另套 H3 Turbo 或自訂 LoRA；專案原本的 H3 設定已保留。${project.video_model === "h3_ref_patch" ? "每鏡需有參考素材，純文字鏡頭會提示修正。" : ""}`;
     $("#sfMemoryOptimizationHint").textContent = "此專用流程暫不疊加 H3 記憶體最佳化；切回 H3 會恢復原選擇。";
     return;
   }
@@ -3865,7 +3896,7 @@ function renderShortFilmWorkspace() {
   $("#sfAspectRatio").value = project.aspect_ratio || "16:9";
   $("#sfMegapixels").value = String(project.megapixels ?? 0.4);
   const videoModel = project.video_model || "h3";
-  if (!["h3", "fasth3_omni_nvfp4", "pika_h3_flex", "h3_ref_patch", "freevideo_vdn_h3"].includes(videoModel) && !Array.from($("#sfVideoModel").options).some(option => option.value === String(videoModel))) $("#sfVideoModel").add(new Option(`不支援的影片模型：${String(videoModel)}`, String(videoModel)));
+  if (!["h3", "fasth3_omni_nvfp4", "pika_h3_flex", "h3_ref_patch", "freevideo_vdn_h3", "dmad_h3_8step"].includes(videoModel) && !Array.from($("#sfVideoModel").options).some(option => option.value === String(videoModel))) $("#sfVideoModel").add(new Option(`不支援的影片模型：${String(videoModel)}`, String(videoModel)));
   $("#sfVideoModel").value = videoModel;
   if (typeof syncVideoModelStatus === "function") syncVideoModelStatus();
   $("#sfQuality").value = project.quality_mode || "native";
@@ -4037,7 +4068,7 @@ async function loadShortFilmJobs(force = false) {
     const durationLabel = hasRetime
       ? `原始 ${Number(job.original_duration).toFixed(2)} 秒 → 節奏版 ${Number(job.duration).toFixed(2)} 秒`
       : `影片 ${Number(job.duration || 0).toFixed(2)} 秒`;
-    const modelLabel = ({ h3: "MiniMax H3", fasth3_omni_nvfp4: "FastH3-Omni NVFP4", pika_h3_flex: "Pika H3 Flex", h3_ref_patch: "H3 FL2VA + Ref Patch", freevideo_vdn_h3: "FreeVideo／VDN-H3" })[job.video_model || "h3"] || "未知影片模型";
+    const modelLabel = ({ h3: "MiniMax H3", fasth3_omni_nvfp4: "FastH3-Omni NVFP4", pika_h3_flex: "Pika H3 Flex", h3_ref_patch: "H3 FL2VA + Ref Patch", freevideo_vdn_h3: "FreeVideo／VDN-H3", dmad_h3_8step: "DMAD H3 · 8 步" })[job.video_model || "h3"] || "未知影片模型";
     const subtitle = `${contextLabel} · ${modelLabel} · ${job.width}×${job.height} · ${date} · ${durationLabel} · ${executionLabel} · ${job.id.slice(0, 8)}`;
     const open = active || expandedShortFilmJobIds.has(job.id);
     return `<details class="job-card shortfilm-job-card ${job.favorite ? "favorite" : ""}" data-shortfilm-job-id="${job.id}" ${open ? "open" : ""}>
@@ -4104,7 +4135,12 @@ function renderShortFilmShotRequests() {
 
 async function compileShortFilmShot(shotId, generate = false) {
   const original = activeShortFilmProject();
-  if (!original || !shortFilmFlatten(original).some(item => item.shot.id === shotId)) throw new Error("找不到短片鏡頭。");
+  const shot = original && shortFilmFlatten(original).find(item => item.shot.id === shotId)?.shot;
+  if (!shot) throw new Error("找不到短片鏡頭。");
+  if (original.video_model === "dmad_h3_8step") {
+    const error = shortFilmDmadShotError(shortFilmShotReferenceUsage(original, shot), shot.duration);
+    if (error) throw new Error(error);
+  }
   if (original.video_model && original.video_model !== "h3") {
     const error = videoModelSelectionError(original.video_model);
     if (error) throw new Error(error);
@@ -4270,7 +4306,7 @@ function renderShortFilmBatch(batch = shortFilmBatch) {
   } else if (batch?.status === "completed") $("#shortfilmBatchNote").textContent = "未完成鏡頭已依序製作完成，可在短片作品列表預覽。";
   else if (batch) $("#shortfilmBatchNote").textContent = batch.error || "流程已暫停。接續會使用原設定；修改內容後請開始新的流程。";
   else $("#shortfilmBatchNote").textContent = "連戲鏡頭會等待上一鏡完成並擷取尾幀。每鏡完整稿均需確認後才生成；關閉頁面後可再回來確認。";
-  if (batch) $("#shortfilmBatchNote").textContent += ` · ${({ h3: "MiniMax H3", fasth3_omni_nvfp4: "FastH3-Omni NVFP4", pika_h3_flex: "Pika H3 Flex", h3_ref_patch: "H3 FL2VA + Ref Patch", freevideo_vdn_h3: "FreeVideo／VDN-H3" })[batch.snapshot?.video_model || "h3"] || "未知影片模型"}`;
+  if (batch) $("#shortfilmBatchNote").textContent += ` · ${({ h3: "MiniMax H3", fasth3_omni_nvfp4: "FastH3-Omni NVFP4", pika_h3_flex: "Pika H3 Flex", h3_ref_patch: "H3 FL2VA + Ref Patch", freevideo_vdn_h3: "FreeVideo／VDN-H3", dmad_h3_8step: "DMAD H3 · 8 步" })[batch.snapshot?.video_model || "h3"] || "未知影片模型"}`;
 }
 
 async function loadShortFilmBatchStatus() {

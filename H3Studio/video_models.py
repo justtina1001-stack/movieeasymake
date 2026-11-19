@@ -9,10 +9,11 @@ VIDEO_MODEL_FAST = "fasth3_omni_nvfp4"
 VIDEO_MODEL_PIKA = "pika_h3_flex"
 VIDEO_MODEL_REF_PATCH = "h3_ref_patch"
 VIDEO_MODEL_FREEVIDEO = "freevideo_vdn_h3"
-VIDEO_MODELS = (VIDEO_MODEL_H3, VIDEO_MODEL_FAST, VIDEO_MODEL_PIKA, VIDEO_MODEL_REF_PATCH, VIDEO_MODEL_FREEVIDEO)
+VIDEO_MODEL_DMAD = "dmad_h3_8step"
+VIDEO_MODELS = (VIDEO_MODEL_H3, VIDEO_MODEL_FAST, VIDEO_MODEL_PIKA, VIDEO_MODEL_REF_PATCH, VIDEO_MODEL_FREEVIDEO, VIDEO_MODEL_DMAD)
 VIDEO_MODES = ("t2v", "fl2va", "r2v", "replace", "extend", "symbol_loop", "popup_panel", "mg_animation")
 REFERENCE_VIDEO_MODES = ("r2v", "replace", "popup_panel", "mg_animation")
-FIXED_RECIPE_MODELS = (VIDEO_MODEL_FAST, VIDEO_MODEL_PIKA, VIDEO_MODEL_REF_PATCH, VIDEO_MODEL_FREEVIDEO)
+FIXED_RECIPE_MODELS = (VIDEO_MODEL_FAST, VIDEO_MODEL_PIKA, VIDEO_MODEL_REF_PATCH, VIDEO_MODEL_FREEVIDEO, VIDEO_MODEL_DMAD)
 # FreeVideo tiers. Weight placement is managed by its
 # isolated worker; none of the native-H3 sampling or VAE patches are layered on.
 FREEVIDEO_QUALITY_RECIPES = {
@@ -46,13 +47,35 @@ FASTH3_LICENSE_URL = "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICE
 FASTH3_COMFY_REVISION = "b1a247c9cf9dbfda4b2c0a0c1d50950667eeaa0c"
 FASTH3_MIN_COMFY_VERSION = "0.42.0"
 FASTH3_STEPS = 8
+DMAD_H3_LORA_FILENAME = "dmad_minimax_h3_8step_full_critic_comfyui.safetensors"
+DMAD_H3_LORA_SIZE = 1956196016
+DMAD_H3_LICENSE_URL = "https://huggingface.co/ZhengmingYu/DMAD/blob/main/LICENSE"
+DMAD_H3_STEPS = 8
+DMAD_H3_SCHEDULER = "simple"
+DMAD_H3_SAMPLER = "lcm"
+DMAD_H3_VIDEO_SHIFT = 12.0
+DMAD_H3_AUDIO_SHIFT = 2.0
+DMAD_H3_STOCK_MAX_FRAMES = 124
+DMAD_H3_UNSUPPORTED_MODE = "DMAD H3 8 步版只支援文生影片，含原生聲音。需要參考素材、首尾幀或續接時，請選擇其他影片模型。"
+DMAD_H3_LONG_DURATION_UNAVAILABLE = "這個運算引擎的 H3 省顯存節點未就緒。DMAD H3 請選擇 5 秒，或更新引擎的 H3-Optimizations 後再生成長片。"
+H3_MEMORY_OPTIMIZATION_SETTINGS = {
+    "fused_qkv": "auto",
+    "mlp_memory": "auto",
+    "chunk_rows": 4096,
+    "preserve_precision": True,
+    "precision_mode": "Auto",
+    "qkv_streaming_mode": "Auto",
+    "embedding_memory_mode": "Auto",
+    "kitchen_v_memory_mode": "Standard",
+}
+VIDEO_MODEL_LORAS = frozenset((*PIKA_LORA_FILENAMES.values(), DMAD_H3_LORA_FILENAME))
 
 
 def normalize_video_model(value):
     if value is None or value == "":
         return VIDEO_MODEL_H3
     if not isinstance(value, str) or value not in VIDEO_MODELS:
-        raise ValueError("影片模型必須是原版 H3、FastH3、Pika H3 Flex、H3 Ref Patch 或 FreeVideo／VDN-H3。")
+        raise ValueError("影片模型必須是原版 H3、FastH3、DMAD H3、Pika H3 Flex、H3 Ref Patch 或 FreeVideo／VDN-H3。")
     return value
 
 
@@ -139,6 +162,41 @@ def pika_node_support(schemas):
             and "lcm" in input_choices(schemas.get("KSamplerSelect", {}), "sampler_name"))
 
 
+def dmad_h3_node_support(schemas):
+    """Validate the native Comfy graph used by the released T2AV student."""
+    contracts = {
+        "MiniMaxH3ImageToVideo": ({"clip": "CLIP", "vae": "VAE", "prompt": "STRING",
+                                  "width": "INT", "height": "INT", "length": "INT"}, ["CONDITIONING", "LATENT"]),
+        "LoraLoaderModelOnly": ({"model": "MODEL", "strength_model": "FLOAT"}, ["MODEL"]),
+        "MiniMaxH3SigmaShift": ({"model": "MODEL", "shift_video": "FLOAT", "shift_audio": "FLOAT"}, ["MODEL"]),
+        "BasicScheduler": ({"model": "MODEL", "steps": "INT", "denoise": "FLOAT"}, ["SIGMAS"]),
+        "BasicGuider": ({"model": "MODEL", "conditioning": "CONDITIONING"}, ["GUIDER"]),
+        "SamplerCustomAdvanced": ({"noise": "NOISE", "guider": "GUIDER", "sampler": "SAMPLER",
+                                   "sigmas": "SIGMAS", "latent_image": "LATENT"}, ["LATENT"]),
+    }
+    try:
+        return (all(all(_input(schemas[name], field)[:1] == [kind] for field, kind in fields.items())
+                    and list(schemas[name].get("output", []))[:len(outputs)] == outputs
+                    for name, (fields, outputs) in contracts.items())
+                and DMAD_H3_SCHEDULER in input_choices(schemas["BasicScheduler"], "scheduler")
+                and DMAD_H3_SAMPLER in input_choices(schemas["KSamplerSelect"], "sampler_name"))
+    except (KeyError, TypeError, AttributeError):
+        return False
+
+
+def dmad_h3_memory_node_support(schemas):
+    memory = schemas.get("H3MemoryOptimization", {})
+    try:
+        return (_input(memory, "model")[:1] == ["MODEL"]
+                and _input(memory, "chunk_rows")[:1] == ["INT"]
+                and _input(memory, "preserve_precision")[:1] == ["BOOLEAN"]
+                and list(memory.get("output", []))[:1] == ["MODEL"]
+                and all(value in input_choices(memory, name) for name, value in H3_MEMORY_OPTIMIZATION_SETTINGS.items()
+                        if isinstance(value, str)))
+    except (TypeError, AttributeError):
+        return False
+
+
 def ref_patch_node_support(schemas):
     patch = schemas.get("MiniMaxH3RefPatchLoader", {})
     return (fasth3_node_support(schemas, require_shift=False)
@@ -195,6 +253,13 @@ def video_model_profiles(inventory):
         fast_error = "FastH3 完整 PDD 模型需要 ComfyUI 0.42.0 以上與對應依賴；請主機更新引擎後重啟。"
     elif not inventory.get("fasth3_nodes_ready"):
         fast_error = "FastH3 所需的 H3 條件、首尾引導或 Sigma Shift 節點尚未就緒，請更新 GPU 主機引擎後重啟。"
+    dmad_error = None
+    if not inventory.get(VIDEO_MODEL_DMAD):
+        dmad_error = "DMAD H3 8 步權重尚未安裝，請在 GPU 主機執行 setup_dmad_h3.bat。"
+    elif not all(inventory.get(name) for name in ("fl2va", "text_encoder", "audio_vae", "video_vae_fp16")):
+        dmad_error = "DMAD H3 需要 H3 FL2VA 底模、文字編碼器、FP16 影片 VAE 和聲音 VAE，請在 GPU 主機補齊。"
+    elif not inventory.get("dmad_h3_nodes_ready"):
+        dmad_error = "DMAD H3 所需的 H3 條件、Sigma Shift 與 LCM 採樣節點尚未就緒。"
     pika_ready = {mode: shared and bool(inventory.get("ref2va" if mode in REFERENCE_VIDEO_MODES else "fl2va"))
                  and bool(inventory.get("pika_ref2va" if mode in REFERENCE_VIDEO_MODES else "pika_fl2va"))
                  and bool(inventory.get("pika_nodes_ready")) for mode in VIDEO_MODES}
@@ -236,4 +301,11 @@ def video_model_profiles(inventory):
          "custom_loras_supported": False, "memory_optimization_supported": False,
          "video_vae_supported": False, "storyboard_image_guides_supported": False,
          "reference_warning": FREEVIDEO_REFERENCE_WARNING, "license_url": FASTH3_LICENSE_URL},
+        {"id": VIDEO_MODEL_DMAD, "label": "DMAD H3 · 8 步", "ready": dmad_error is None,
+         "modes": ["t2v"], "mode_ready": {mode: mode == "t2v" and dmad_error is None for mode in VIDEO_MODES},
+         "error": dmad_error, "fixed_steps": DMAD_H3_STEPS, "fixed_scheduler": DMAD_H3_SCHEDULER,
+         "fixed_sampler": DMAD_H3_SAMPLER, "fixed_ref_image_size": "match",
+         "dmad_h3_long_duration_supported": dmad_error is None and inventory.get("dmad_h3_memory_node_ready") is True,
+         "quality_modes_supported": False, "custom_loras_supported": False, "memory_optimization_supported": False,
+         "video_vae_supported": False, "storyboard_image_guides_supported": False, "license_url": DMAD_H3_LICENSE_URL},
     ]

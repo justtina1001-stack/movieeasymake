@@ -48,7 +48,7 @@ function fixture(shots = []) {
     },
     async waitForShortFilmJob(id) { context.waits.push(id); return {status: 'completed'}; },
   });
-  for (const name of ['videoModelSelectionError', 'shortFilmFlatten', 'shortFilmSegmentDraft', 'shortFilmSegmentPreview', 'shortFilmAliasMentioned', 'shortFilmShotAssetSelection', 'shortFilmShotReferenceUsage', 'shortFilmBatchBlockers', 'buildShortFilmSegmentRows', 'findShortFilmShot', 'renderShortFilmBatch', 'loadShortFilmBatchStatus', 'runShortFilmBatch', 'stopShortFilmBatch', 'reviewShortFilmBatchPrompt']) {
+  for (const name of ['videoModelSelectionError', 'shortFilmFlatten', 'shortFilmSegmentDraft', 'shortFilmSegmentPreview', 'shortFilmAliasMentioned', 'shortFilmShotAssetSelection', 'shortFilmShotReferenceUsage', 'shortFilmDmadShotError', 'shortFilmBatchBlockers', 'buildShortFilmSegmentRows', 'findShortFilmShot', 'renderShortFilmBatch', 'loadShortFilmBatchStatus', 'runShortFilmBatch', 'stopShortFilmBatch', 'reviewShortFilmBatchPrompt']) {
     const start = source.search(new RegExp(`(?:async )?function ${name}\\(`));
     assert.notEqual(start, -1);
     vm.runInContext(source.slice(start, source.indexOf('\n}', start) + 2), context);
@@ -58,6 +58,24 @@ function fixture(shots = []) {
 }
 
 const shot = (index, overrides = {}) => ({id: `s${index}`, title: `shot ${index}`, action: 'walk', duration: 5, status: 'draft', asset_ids: [], continue_previous: index > 0, ...overrides});
+
+test('DMAD shortfilm batch rejects media-dependent shots and keeps all draft choices', async () => {
+  const model = 'dmad_h3_8step';
+  const { context, run } = fixture([shot(0), shot(1, { storyboard_asset_id: 'storyboard' })]);
+  context.project.video_model = model;
+  context.videoModelSupported = true;
+  context.videoModelProfiles = [{ id: model, ready: true, modes: ['t2v'] }];
+  const before = JSON.stringify(context.project);
+  await run('runShortFilmBatch()');
+  assert.match(context.messages.at(-1), /shot 1.*僅支援文字鏡頭/);
+  assert.equal(context.calls.length, 0);
+  assert.equal(JSON.stringify(context.project), before);
+  const edit = context.project.scenes[0].shots[1];
+  edit.storyboard_asset_id = null;
+  edit.continue_previous = false;
+  await run('runShortFilmBatch()');
+  assert.deepEqual(context.calls, ['/api/scripts/status', '/api/shortfilms/project/batch']);
+});
 
 test('short-film batch tracking and resume use the frozen model independently of edited settings',async()=>{
   const {context,element}=fixture([shot(0)]);

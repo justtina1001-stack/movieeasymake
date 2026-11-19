@@ -91,6 +91,32 @@ test('small-resolution FreeVideo effects disclose equivalent two-pass plans befo
   }
 });
 
+test('DMAD effects preview and submit text while preserving an unsupported image source', async () => {
+  const model = 'dmad_h3_8step';
+  const status = modelStatus();
+  status.models.push({ id: model, ready: true, mode_ready: { t2v: true }, dmad_h3_long_duration_supported: false });
+  const f = await fixture({ status, draft: { spec: { ...defaults, video_model: model, source_mode: 'image' }, assets: { image: { id: a, name: '參考圖.png' } } } });
+  assert.equal(f.el('previewEffect').disabled, true);
+  assert.match(f.el('effectValidation').textContent, /僅支援文字生影片/);
+  await f.ui.prepareReview();
+  assert.equal(f.calls.some(call => call.url === '/api/effects/preview'), false);
+  f.el('effectSourceMode').value = 'text';
+  f.el('effectSourceDuration').value = '6';
+  await f.fire('effectSourceMode');
+  assert.equal(f.el('previewEffect').disabled, true);
+  assert.match(f.el('effectValidation').textContent, /記憶體最佳化節點/);
+  f.el('effectSourceDuration').value = '5';
+  await f.fire('effectSourceDuration');
+  await f.ui.prepareReview();
+  assert.match(f.el('effectReviewSummary').textContent, /DMAD H3 · 8 步\nLCM／simple/);
+  assert.equal(f.ui.state.assets.image.id, a);
+  await f.ui.confirmReview();
+  const sent = JSON.parse(f.calls.find(call => call.url === '/api/effects/jobs' && call.options.method === 'POST').options.body);
+  assert.equal(sent.video_model, model);
+  assert.equal(sent.source_mode, 'text');
+  assert.equal(sent.source_asset_id, undefined);
+});
+
 test('explicit presets preserve the source, manuscript, color and advanced cleanup values',async()=>{
   const f=await fixture({draft:{spec:{...defaults,prompt:'保留的描述',color:'#ab34ef',black_level:.06,loop_blend:.1,source_mode:'video'},assets:{video:{id:a,name:'原片.mp4'}}}});
   f.el('effectKind').value='lightning';await f.fire('effectKind');await f.fire('applyEffectPreset','click');

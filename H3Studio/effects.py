@@ -23,7 +23,7 @@ from domain import compile_request, required_asset_ids
 from effects_spec import EFFECT_MODELS, MAX_RETIME_SOURCE_DURATION
 from generation_review import GenerationReviewError, GenerationReviewStore, prompt_review_item, review_digest
 from queue_cancel import QueueCancelError
-from video_models import video_model_profiles
+from video_models import VIDEO_MODEL_DMAD, video_model_profiles
 
 
 SAFE_ID = re.compile(r"[a-f0-9]{32}\Z")
@@ -213,10 +213,10 @@ class EffectJobManager:
             prepared = await self.app["prepare_generation_payload"](raw)
             compiled = compile_request(prepared)
             validate_effect_compiled(compiled)
+            if compiled.video_model == VIDEO_MODEL_DMAD:
+                await self.app["verify_video_recipe"](compiled)
             for identifier in required_asset_ids(compiled):
                 self.assets.path_for(identifier)
-            if compiled.video_model not in MODELS:
-                raise ValueError("特效動畫目前支援 H3、FastH3、Pika H3 Flex 與 FreeVideo／VDN-H3。")
             check_source_range(spec, {"duration": compiled.actual_duration})
             generation = prompt_review_item(compiled, prepared=prepared)
             warnings.extend(generation.get("warnings") or [])
@@ -242,6 +242,8 @@ class EffectJobManager:
                 raise GenerationReviewError("這份確認稿不屬於特效動畫，請重新預覽。")
             if ((context.get("prepared") or {}).get("h3_translation") or {}).get("status") in {"unavailable", "failed"} and not original_confirmed:
                 raise GenerationReviewError("英文整理未完成，請先明確確認使用目前原文稿，或重新預覽重試整理；尚未送出生成。")
+            if reviewed["compiled"] and reviewed["compiled"].video_model == VIDEO_MODEL_DMAD:
+                await self.app["verify_video_recipe"](reviewed["compiled"])
             spec = context["spec"]
             if spec["source_mode"] in {"video", "image"}:
                 current = await asyncio.to_thread(source_snapshot, self.source_asset(spec))

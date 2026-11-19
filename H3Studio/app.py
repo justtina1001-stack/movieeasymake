@@ -31,7 +31,8 @@ from comfy_client import ComfyClient, ComfyExecutionError, ComfyJobMissingError
 from engine_prompt_presence import EnginePromptPresenceGuard
 from video_generation_errors import video_generation_error_fields
 from domain import CompiledRequest, RequestError, build_workflow, compile_request, compute_dimensions, required_asset_ids, TURBO_LORA_CANDIDATES, IMAGE_ONLY_LORA_FILENAMES, validate_runtime_inventory, resolve_video_vae
-from video_models import FREEVIDEO_PREVIEW_UNAVAILABLE, VIDEO_MODEL_H3, PIKA_LORA_FILENAMES, video_model_profiles
+from video_models import (DMAD_H3_UNSUPPORTED_MODE, FREEVIDEO_PREVIEW_UNAVAILABLE,
+                          VIDEO_MODEL_DMAD, VIDEO_MODEL_H3, VIDEO_MODEL_LORAS, video_model_profiles)
 from freevideo_preview_output import freevideo_staged_output, freevideo_staged_path
 from h3_media import prepare_media_payload, normalized_reference_video, reference_video_ids
 from h3_prompt_translation import H3PromptTranslator, original_h3_payload, prepare_h3_payload
@@ -2592,16 +2593,19 @@ def create_app() -> web.Application:
         )
         return await prepare_h3_payload(app, prepared)
 
-    async def verify_freevideo_preview(compiled: CompiledRequest) -> None:
-        if not compiled.freevideo_preview_first:
+    async def verify_video_recipe(compiled: CompiledRequest) -> None:
+        if not compiled.freevideo_preview_first and compiled.video_model != VIDEO_MODEL_DMAD:
             return
         try:
             inventory = await comfy.model_inventory()
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError, RuntimeError, ValueError) as error:
-            raise RequestError(FREEVIDEO_PREVIEW_UNAVAILABLE) from error
+            message = (FREEVIDEO_PREVIEW_UNAVAILABLE if compiled.freevideo_preview_first
+                       else "目前無法確認運算引擎是否已準備好 DMAD H3，請檢查連線後重試。")
+            raise RequestError(message) from error
         validate_runtime_inventory(compiled, inventory)
 
     app["prepare_generation_payload"] = prepare_generation_payload
+    app["verify_video_recipe"] = verify_video_recipe
     register_effect_routes(app, STATIC_DIR, DATA_DIR)
     register_sound_effect_routes(app)
     register_job_thumbnails(app, OUTPUT_DIR)
@@ -2626,7 +2630,7 @@ def create_app() -> web.Application:
         try:
             names = await comfy.list_loras()
             reserved = {name for candidates in TURBO_LORA_CANDIDATES.values() for name in candidates}
-            reserved.update(PIKA_LORA_FILENAMES.values())
+            reserved.update(VIDEO_MODEL_LORAS)
             reserved.update(IMAGE_ONLY_LORA_FILENAMES)
             custom_names = [name.replace("\\", "/") for name in names if name.replace("\\", "/").split("/")[-1] not in reserved]
             return web.json_response({
@@ -2983,6 +2987,8 @@ def create_app() -> web.Application:
             raise ShortFilmError("找不到指定鏡頭。")
         scene, shot = flattened[shot_index]
         validate_shot_references(project, scene, shot)
+        if project.get("video_model") == VIDEO_MODEL_DMAD and shot.get("continue_previous"):
+            raise ShortFilmError(DMAD_H3_UNSUPPORTED_MODE)
         continuation_asset_id = shot.get("continuation_asset_id")
         if shot.get("continue_previous"):
             if shot_index == 0:
@@ -3049,6 +3055,7 @@ def create_app() -> web.Application:
         source_payload = copy.deepcopy(raw_payload)
         raw_payload = await prepare_generation_payload(raw_payload)
         compiled = compile_request(raw_payload)
+        await verify_video_recipe(compiled)
         for asset_id in required_asset_ids(compiled):
             assets.path_for(asset_id)
         data = asdict(compiled)
@@ -3099,6 +3106,7 @@ def create_app() -> web.Application:
         if generation_source(shortfilms.get(project_id)) != generation_source(snapshot):
             raise ShortFilmBatchError("專案設定已改變，請開始新的影片流程。", 409)
         compiled = compiled_from_review(packet["compiled"])
+        await verify_video_recipe(compiled)
         for asset_id in required_asset_ids(compiled):
             assets.path_for(asset_id)
         return jobs.create(compiled, copy.deepcopy(packet["prepared_payload"]))
@@ -3135,6 +3143,7 @@ def create_app() -> web.Application:
             source_payload = await request.json()
             payload = await prepare_generation_payload(source_payload)
             compiled = compile_request(payload)
+            await verify_video_recipe(compiled)
             for asset_id in required_asset_ids(compiled):
                 assets.path_for(asset_id)
             if compiled.continuation_source_asset:
@@ -3145,7 +3154,6 @@ def create_app() -> web.Application:
             data["asset_count"] = len(required_asset_ids(compiled))
             data["prepared_payload"] = payload
             if compiled.freevideo_preview_first:
-                await verify_freevideo_preview(compiled)
                 data["freevideo_preview_upscale_factor"] = 2
             data.update(reviews.issue(source_payload, payload, compiled))
             media = payload.get("media_preflight") or {}
@@ -3224,7 +3232,7 @@ def create_app() -> web.Application:
             else:
                 payload = await prepare_generation_payload(submitted)
                 compiled = compile_request(payload)
-            await verify_freevideo_preview(compiled)
+            await verify_video_recipe(compiled)
             for asset_id in required_asset_ids(compiled):
                 assets.path_for(asset_id)
             if compiled.continuation_source_asset:

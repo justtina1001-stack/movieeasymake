@@ -12,7 +12,8 @@ from custom_loras import normalize_loras
 from dialogue import format_dialogue
 from h3_prompt_format import number_speakers
 from domain import FL_ONLY_QUALITY_MODES, REF_ONLY_QUALITY_MODES, QUALITY_MODES
-from video_models import (VIDEO_MODEL_FAST, VIDEO_MODEL_PIKA, VIDEO_MODEL_REF_PATCH,
+from video_models import (DMAD_H3_STEPS, DMAD_H3_UNSUPPORTED_MODE,
+                          VIDEO_MODEL_DMAD, VIDEO_MODEL_FAST, VIDEO_MODEL_PIKA, VIDEO_MODEL_REF_PATCH,
                           FIXED_RECIPE_MODELS, normalize_video_model, normalize_freevideo_quality)
 
 
@@ -620,6 +621,8 @@ def compile_shot_payload(
         if not asset["image_asset_ids"] and not asset["audio_asset_id"]:
             warnings.append(f"素材「{asset['alias']}」沒有圖片或聲音，會只使用名稱與文字描述。")
     referenced = [asset for asset in selected if asset["image_asset_ids"] or asset["audio_asset_id"]]
+    if project.get("video_model") == VIDEO_MODEL_DMAD and (referenced or shot["storyboard_asset_id"] or shot["continue_previous"]):
+        raise ShortFilmError(DMAD_H3_UNSUPPORTED_MODE)
 
     location = ", ".join(value for value in [scene["location"], scene["time_of_day"]] if value) or "the established story location"
     style = project["style"] or "cinematic visual storytelling with coherent lighting"
@@ -794,6 +797,8 @@ def compile_shot_payload(
                        quality_mode="native", memory_optimization=False, custom_loras=[])
     if project.get("video_model") == VIDEO_MODEL_FAST:
         payload.update(quality_mode="native", steps=8, scheduler="simple", memory_optimization=False, custom_loras=[])
+    elif project.get("video_model") == VIDEO_MODEL_DMAD:
+        payload.update(steps=DMAD_H3_STEPS, video_vae="auto", memory_optimization=False, custom_loras=[])
     elif project.get("video_model") == VIDEO_MODEL_PIKA:
         payload.update(quality_mode="native", steps=6, scheduler="manual", memory_optimization=False, custom_loras=[])
     elif project.get("video_model") == VIDEO_MODEL_REF_PATCH:

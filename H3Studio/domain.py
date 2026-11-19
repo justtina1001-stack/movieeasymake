@@ -10,6 +10,10 @@ from h3_prompt_format import base_prompt as format_base_prompt, combine_storyboa
 from h3_prompt_references import validate_reference_sections, validate_uploaded_labels
 from typing import Any
 from video_models import (FASTH3_FILENAME, FASTH3_STEPS, VIDEO_MODEL_FAST, VIDEO_MODEL_H3,
+                          DMAD_H3_LORA_FILENAME, DMAD_H3_STEPS, DMAD_H3_SCHEDULER, DMAD_H3_SAMPLER,
+                          DMAD_H3_VIDEO_SHIFT, DMAD_H3_AUDIO_SHIFT, DMAD_H3_UNSUPPORTED_MODE,
+                          DMAD_H3_STOCK_MAX_FRAMES, DMAD_H3_LONG_DURATION_UNAVAILABLE, H3_MEMORY_OPTIMIZATION_SETTINGS,
+                          VIDEO_MODEL_DMAD, VIDEO_MODEL_LORAS,
                           VIDEO_MODEL_PIKA, VIDEO_MODEL_REF_PATCH,
                           VIDEO_MODEL_FREEVIDEO, FREEVIDEO_QUALITY_RECIPES, FREEVIDEO_REFERENCE_WARNING,
                           FREEVIDEO_PREVIEW_MODES, FREEVIDEO_PREVIEW_QUALITIES, FREEVIDEO_PREVIEW_UNAVAILABLE,
@@ -170,6 +174,12 @@ def resolve_video_vae(compiled: CompiledRequest, inventory: dict[str, bool]) -> 
         if choice != "auto":
             raise RequestError("FreeVideo 使用獨立執行環境管理影片解碼，請將影片 VAE 設為自動；原版 H3 的 VAE 選項不適用。")
         return None
+    if compiled.video_model == VIDEO_MODEL_DMAD:
+        if choice not in {"auto", "fp16"}:
+            raise RequestError("DMAD H3 使用固定的 FP16 影片 VAE，請選擇自動或 FP16。")
+        if not inventory.get("video_vae_fp16"):
+            raise RequestError("目前運算引擎找不到 DMAD H3 所需的 FP16 影片 VAE。")
+        return VIDEO_VAE_FILENAMES["fp16"]
     if choice not in VIDEO_VAE_MODES:
         raise RequestError("不支援的影片解碼選項，請選擇自動、INT8 或 FP16。")
     # Older inventory producers only advertised the FP16 VAE under video_vae.
@@ -209,10 +219,15 @@ def validate_runtime_inventory(compiled: CompiledRequest, inventory: dict[str, b
             raise RequestError(profile["error"])
         resolve_video_vae(compiled, inventory)
         return
-    if compiled.video_model in {VIDEO_MODEL_PIKA, VIDEO_MODEL_REF_PATCH}:
+    if compiled.video_model in {VIDEO_MODEL_PIKA, VIDEO_MODEL_REF_PATCH, VIDEO_MODEL_DMAD}:
         profile = next(item for item in video_model_profiles(inventory) if item["id"] == compiled.video_model)
+        if compiled.video_model == VIDEO_MODEL_DMAD and compiled.mode != "t2v":
+            raise RequestError(DMAD_H3_UNSUPPORTED_MODE)
         if not profile["mode_ready"].get(compiled.mode):
             raise RequestError(profile["error"] or "所選影片模型的模式、底模或節點尚未就緒，請補齊對應元件。")
+        if (compiled.video_model == VIDEO_MODEL_DMAD and compiled.length > DMAD_H3_STOCK_MAX_FRAMES
+                and not profile["dmad_h3_long_duration_supported"]):
+            raise RequestError(DMAD_H3_LONG_DURATION_UNAVAILABLE)
         resolve_video_vae(compiled, inventory)
         return
     family = "ref2va" if compiled.mode in {"r2v", "replace", "popup_panel", "mg_animation"} else "fl2va"
@@ -514,6 +529,14 @@ def compile_request(payload: dict[str, Any]) -> CompiledRequest:
         raise RequestError("不支援的生成模式。")
     if video_model == VIDEO_MODEL_REF_PATCH and mode not in REFERENCE_VIDEO_MODES:
         raise RequestError("Ref Patch 只支援多模態參考、角色替換、彈窗面板與 MG 動畫；文生、首尾、續接與圖騰循環請選擇其他模型。")
+    if video_model == VIDEO_MODEL_DMAD:
+        if mode != "t2v":
+            raise RequestError(DMAD_H3_UNSUPPORTED_MODE)
+        if video_vae not in {"auto", "fp16"}:
+            raise RequestError("DMAD H3 使用固定的 FP16 影片 VAE，請選擇自動或 FP16。")
+        if any(payload.get(key) for key in ("first_image_asset_id", "last_image_asset_id", "references",
+                                           "continuation_source_job_id", "continuation_source_asset_id", "continuation_merge")):
+            raise RequestError(DMAD_H3_UNSUPPORTED_MODE)
     try:
         freevideo_quality = normalize_freevideo_quality(payload.get("freevideo_quality"))
     except ValueError as error:
@@ -540,12 +563,12 @@ def compile_request(payload: dict[str, Any]) -> CompiledRequest:
     except ValueError as error:
         raise RequestError(str(error)) from error
     reserved_loras = {name for candidates in TURBO_LORA_CANDIDATES.values() for name in candidates}
-    reserved_loras.update(PIKA_LORA_FILENAMES.values())
+    reserved_loras.update(VIDEO_MODEL_LORAS)
     if any(item["name"].split("/")[-1] in IMAGE_ONLY_LORA_FILENAMES
            for item in custom_loras if item["enabled"] and item["strength"] > 0):
         raise RequestError("Anima RGBA LoRA 僅供圖片工作室使用，不適用 H3 影片模型。")
     if any(item["name"].split("/")[-1] in reserved_loras for item in custom_loras if item["enabled"]):
-        raise RequestError("內建 Turbo／Pika LoRA 請從影片模型或生成品質選擇，避免重複載入或使用錯誤的取樣設定。")
+        raise RequestError("內建 Turbo／Pika／DMAD LoRA 請從影片模型或生成品質選擇，避免重複載入或使用錯誤的取樣設定。")
     requested_duration = min(15.0, max(5.0, _safe_float(payload.get("duration"), 5.0)))
     length = aligned_frame_count(requested_duration)
     seed = _safe_int(payload.get("seed"), 1)
@@ -562,6 +585,8 @@ def compile_request(payload: dict[str, Any]) -> CompiledRequest:
     quality_mode = _clean_text(payload.get("quality_mode")) or "native"
     if video_model == VIDEO_MODEL_FAST and quality_mode != "native":
         raise RequestError("FastH3 已內建 8 步生成，請關閉原版 H3 的 Turbo／SLA／品質加速選項。")
+    if video_model == VIDEO_MODEL_DMAD and quality_mode != "native":
+        raise RequestError("DMAD H3 使用固定的 8 步配方，請關閉原版 H3 的 Turbo／SLA／品質加速選項。")
     if video_model in {VIDEO_MODEL_PIKA, VIDEO_MODEL_REF_PATCH} and quality_mode != "native":
         raise RequestError("Pika H3 Flex／Ref Patch 使用獨立配方，請關閉額外 Turbo／SLA／品質加速選項。")
     if video_model == VIDEO_MODEL_FREEVIDEO and quality_mode != "native":
@@ -578,6 +603,9 @@ def compile_request(payload: dict[str, Any]) -> CompiledRequest:
             raise RequestError("FastH3 尚未驗證與額外 H3 省顯存節點疊加，請關閉獨立省顯存。")
         if any(item["enabled"] and item["strength"] > 0 for item in custom_loras):
             raise RequestError("FastH3 尚未驗證額外 H3 LoRA，請停用自訂 LoRA，或切回原版 H3。")
+    if video_model == VIDEO_MODEL_DMAD and (
+            memory_optimization or any(item["enabled"] and item["strength"] != 0 for item in custom_loras)):
+        raise RequestError("DMAD H3 使用固定配方，請關閉自訂 LoRA 與額外省顯存選項。")
     if video_model in {VIDEO_MODEL_PIKA, VIDEO_MODEL_REF_PATCH}:
         if memory_optimization or any(item["enabled"] and item["strength"] != 0 for item in custom_loras):
             raise RequestError("Pika H3 Flex／Ref Patch 尚未驗證額外省顯存或自訂 LoRA；請停用後再生成，或切回原版 H3。")
@@ -601,6 +629,11 @@ def compile_request(payload: dict[str, Any]) -> CompiledRequest:
         sampler_name = "euler"
         shift_video = 12.0
         shift_audio = 3.0
+    elif video_model == VIDEO_MODEL_DMAD:
+        steps, scheduler, sampler_name, ref_image_size = DMAD_H3_STEPS, DMAD_H3_SCHEDULER, DMAD_H3_SAMPLER, "match"
+        shift_video, shift_audio = DMAD_H3_VIDEO_SHIFT, DMAD_H3_AUDIO_SHIFT
+        model_adapter = DMAD_H3_LORA_FILENAME
+        model_adapter_strength = 1.0
     elif video_model == VIDEO_MODEL_PIKA:
         steps, scheduler, sampler_name, ref_image_size = PIKA_STEPS, "manual", "lcm", "match"
         model_adapter = PIKA_LORA_FILENAMES["ref2va" if reference_mode else "fl2va"]
@@ -1284,7 +1317,8 @@ def build_workflow(
         return _build_freevideo_workflow(compiled, uploaded_assets, output_stem, video_vae_name)
     if compiled.video_vae not in VIDEO_VAE_MODES:
         raise RequestError("不支援的影片解碼選項。")
-    selected_vae = video_vae_name or VIDEO_VAE_FILENAMES.get(compiled.video_vae, VIDEO_VAE_FILENAMES["int8"])
+    default_vae = VIDEO_VAE_FILENAMES["fp16" if compiled.video_model == VIDEO_MODEL_DMAD else "int8"]
+    selected_vae = video_vae_name or VIDEO_VAE_FILENAMES.get(compiled.video_vae, default_vae)
     if selected_vae not in VIDEO_VAE_FILENAMES.values():
         raise RequestError("不支援的影片 VAE 模型。")
     if compiled.video_vae != "auto" and selected_vae != VIDEO_VAE_FILENAMES[compiled.video_vae]:
@@ -1299,7 +1333,21 @@ def build_workflow(
         workflow[node_id] = {"class_type": class_type, "inputs": inputs, "_meta": {"title": title}}
         return node_id
 
-    if compiled.video_model in {VIDEO_MODEL_PIKA, VIDEO_MODEL_REF_PATCH}:
+    if compiled.video_model == VIDEO_MODEL_DMAD:
+        if (compiled.mode != "t2v" or required_asset_ids(compiled)
+                or compiled.continuation_merge or compiled.continuation_source_job or compiled.continuation_source_asset):
+            raise RequestError(DMAD_H3_UNSUPPORTED_MODE)
+        if (compiled.quality_mode != "native" or compiled.memory_optimization or compiled.face_repair
+                or any(item["enabled"] and item["strength"] != 0 for item in compiled.custom_loras)
+                or compiled.turbo_profile is not None or compiled.turbo_lora is not None
+                or compiled.steps != DMAD_H3_STEPS or compiled.scheduler != DMAD_H3_SCHEDULER
+                or compiled.sampler_name != DMAD_H3_SAMPLER or compiled.ref_image_size != "match"
+                or compiled.shift_video != DMAD_H3_VIDEO_SHIFT or compiled.shift_audio != DMAD_H3_AUDIO_SHIFT
+                or compiled.model_adapter != DMAD_H3_LORA_FILENAME or compiled.model_adapter_strength != 1.0
+                or compiled.manual_sigmas or compiled.video_vae not in {"auto", "fp16"}
+                or selected_vae != VIDEO_VAE_FILENAMES["fp16"]):
+            raise RequestError("DMAD H3 工作需要相符的 8 步、LCM、Sigma Shift 與 FP16 影片 VAE，請重新預覽。")
+    elif compiled.video_model in {VIDEO_MODEL_PIKA, VIDEO_MODEL_REF_PATCH}:
         if (compiled.quality_mode != "native" or compiled.memory_optimization or compiled.face_repair
                 or any(item["enabled"] and item["strength"] != 0 for item in compiled.custom_loras)
                 or compiled.turbo_profile is not None or compiled.turbo_lora is not None
@@ -1323,7 +1371,12 @@ def build_workflow(
         else "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
     )
     model = add("UNETLoader", {"unet_name": diffusion_model, "weight_dtype": "default"}, "MiniMax H3 Model")
-    if compiled.video_model == VIDEO_MODEL_PIKA:
+    if compiled.video_model == VIDEO_MODEL_DMAD:
+        model = add("LoraLoaderModelOnly", {"model": [model, 0], "lora_name": compiled.model_adapter,
+                                           "strength_model": compiled.model_adapter_strength}, "DMAD H3 8-Step Adapter")
+        model = add("MiniMaxH3SigmaShift", {"model": [model, 0], "shift_video": compiled.shift_video,
+                                          "shift_audio": compiled.shift_audio}, "DMAD H3 Sigma Shift")
+    elif compiled.video_model == VIDEO_MODEL_PIKA:
         model = add("LoraLoaderModelOnly", {"model": [model, 0], "lora_name": compiled.model_adapter,
                                            "strength_model": compiled.model_adapter_strength}, "Pika H3 Flex Adapter")
     elif compiled.video_model == VIDEO_MODEL_REF_PATCH:
@@ -1353,17 +1406,11 @@ def build_workflow(
         }, "H3 Turbo Sigma Shift")
     if compiled.quality_mode == "turbo_sla" and compiled.memory_optimization:
         raise RequestError("SLA 已內建分塊 QKV，請關閉額外省顯存以避免節點衝突。")
-    if compiled.memory_optimization or compiled.quality_mode == "sparse_experimental":
+    dmad_long_duration = compiled.video_model == VIDEO_MODEL_DMAD and compiled.length > DMAD_H3_STOCK_MAX_FRAMES
+    if dmad_long_duration or compiled.memory_optimization or compiled.quality_mode == "sparse_experimental":
         model = add("H3MemoryOptimization", {
             "model": [model, 0],
-            "fused_qkv": "auto",
-            "mlp_memory": "auto",
-            "chunk_rows": 4096,
-            "preserve_precision": True,
-            "precision_mode": "Auto",
-            "qkv_streaming_mode": "Auto",
-            "embedding_memory_mode": "Auto",
-            "kitchen_v_memory_mode": "Standard",
+            **H3_MEMORY_OPTIMIZATION_SETTINGS,
         }, "H3 Memory Optimization")
     if compiled.quality_mode == "sparse_experimental":
         model = add("H3SparseAttention", {

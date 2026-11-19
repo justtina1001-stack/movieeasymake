@@ -4,11 +4,11 @@ from __future__ import annotations
 import math
 import re
 
-from video_models import VIDEO_MODEL_FREEVIDEO, normalize_freevideo_quality
+from video_models import DMAD_H3_UNSUPPORTED_MODE, VIDEO_MODEL_DMAD, VIDEO_MODEL_FREEVIDEO, normalize_freevideo_quality
 
 
 EFFECTS_VERSION = "20261111-effects-freevideo"
-EFFECT_MODELS = ("h3", "fasth3_omni_nvfp4", "pika_h3_flex", VIDEO_MODEL_FREEVIDEO)
+EFFECT_MODELS = ("h3", "fasth3_omni_nvfp4", "pika_h3_flex", VIDEO_MODEL_FREEVIDEO, VIDEO_MODEL_DMAD)
 MAX_OUTPUT_PIXELS = 120_000_000
 MAX_RETIME_SOURCE_DURATION = 120
 _LABELS = {"kind": "特效類型", "name": "工作名稱", "prompt": "補充描述", "source_mode": "製作來源",
@@ -75,6 +75,8 @@ def normalize_effect_spec(payload):
         video_model = candidate if isinstance(candidate, str) and candidate in EFFECT_MODELS else "h3"
     else:
         video_model = _choice(payload, "video_model", EFFECT_MODELS, "h3")
+        if video_model == VIDEO_MODEL_DMAD and source_mode != "text":
+            raise ValueError(DMAD_H3_UNSUPPORTED_MODE)
     try:
         freevideo_quality = normalize_freevideo_quality(payload.get("freevideo_quality"))
     except ValueError:
@@ -220,5 +222,7 @@ def validate_effect_compiled(compiled):
         raise ValueError("特效稿件包含對白或說話角色，請移除補充描述中的語音指示後重新預覽。")
     if compiled.video_model not in EFFECT_MODELS or compiled.mode not in {"t2v", "fl2va"}:
         raise ValueError("特效生成目前只支援已列出的文生／單圖模型配方。")
+    if compiled.video_model == VIDEO_MODEL_DMAD and compiled.mode != "t2v":
+        raise ValueError(DMAD_H3_UNSUPPORTED_MODE)
     if not re.search(r"overall_soundscape:\s*N/A", compiled.prompt) or not re.search(r"non_diegetic_music:\s*N/A", compiled.prompt):
         raise ValueError("特效生成必須維持靜音與無配樂設定。")

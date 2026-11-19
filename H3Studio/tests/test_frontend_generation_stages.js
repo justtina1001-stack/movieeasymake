@@ -173,6 +173,30 @@ function chooseFreevideoPreview(f) {
   Object.assign(f.c.input,{video_model:model,freevideo_quality:'medium',freevideo_preview_first:true});
 }
 
+test('DMAD final review displays the eight-step adapter and approves the text-only job', async () => {
+  const f = fixture();
+  const model = 'dmad_h3_8step';
+  const adapter = 'dmad_minimax_h3_8step_full_critic_comfyui.safetensors';
+  f.element('#videoModel').value = model;
+  f.c.videoModelSupported = true;
+  f.c.videoModelProfiles = [{ id: model, ready: true, modes: ['t2v'] }];
+  f.c.input.video_model = model;
+  const running = f.c.renderVideo();
+  f.prep.resolve({ ...f.compiled(), video_model: model, steps: 8, model_adapter: adapter });
+  await f.flush();
+  assert.equal(f.c.calls.length, 1);
+  const summary = f.element('#generationReviewSummary').textContent;
+  assert.match(summary, /模型：DMAD H3 · 8 步/);
+  assert.match(summary, /採樣步數：8 步/);
+  assert.match(summary, /LCM／simple · CFG 1 · 影片／聲音 Shift 12／2 · FP16/);
+  assert.ok(summary.includes(adapter));
+  f.c.finishGenerationReview('approve');
+  f.submission.resolve({ id: 'dmad-job' });
+  await running;
+  assert.equal(f.c.calls[1].payload.video_model, model);
+  assert.equal(f.c.calls[1].payload.review_receipt, 'receipt-one');
+});
+
 test('FreeVideo preview requires the host to confirm the staged request and sends that exact approval', async () => {
   const f=fixture();chooseFreevideoPreview(f);
   const running=f.c.renderVideo();
