@@ -4,13 +4,82 @@ import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from aiohttp import web
 
 from comfy_client import ComfyClient, ComfyExecutionError
 from domain import TURBO_LORA_CANDIDATES, VIDEO_VAE_FILENAMES
 from settings import ConnectionSettings
+
+
+class ComfyClientLocalStartupTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.engine = self.root / "ComfyUI"
+        self.python = self.engine / ".venv/Scripts/python.exe"
+        self.python.parent.mkdir(parents=True)
+        self.python.touch()
+        (self.engine / "main.py").touch()
+        self.client = ComfyClient(ConnectionSettings(
+            mode="local", base_url="http://127.0.0.1:8188", comfy_dir=str(self.engine),
+            auto_start_local=True), self.root / "data")
+        self.addCleanup(lambda: self.client.log_handle.close() if self.client.log_handle else None)
+
+    async def test_local_torch_probe_has_longer_timeout_before_single_spawn(self):
+        environment = {"ready": True, "executable": str(self.python)}
+        with (patch.object(self.client, "is_ready", AsyncMock(side_effect=[False] * 6 + [True])),
+              patch("comfy_client.asyncio.sleep", new=AsyncMock()),
+              patch("comfy_client.inspect_python_candidates", return_value=environment) as inspect,
+              patch("comfy_client.subprocess.Popen", return_value=Mock()) as spawn):
+            await self.client.ensure_running()
+        inspect.assert_called_once_with([
+            self.python, self.engine / "venv/Scripts/python.exe",
+            self.engine.parent / "python_embeded/python.exe"], ("torch",), timeout=180)
+        spawn.assert_called_once()
+
+    async def test_existing_engine_ready_during_retry_skips_probe_and_spawn(self):
+        with (patch.object(self.client, "is_ready", AsyncMock(side_effect=[False, False, True])),
+              patch("comfy_client.asyncio.sleep", new=AsyncMock()) as sleep,
+              patch("comfy_client.inspect_python_candidates") as inspect,
+              patch("comfy_client.subprocess.Popen") as spawn):
+            await self.client.ensure_running()
+        self.assertEqual(sleep.await_count, 2)
+        inspect.assert_not_called()
+        spawn.assert_not_called()
+
+    async def test_failed_probe_stops_without_spawning_and_later_call_can_retry(self):
+        with (patch.object(self.client, "is_ready", AsyncMock(return_value=False)) as ready,
+              patch("comfy_client.asyncio.sleep", new=AsyncMock()),
+              patch("comfy_client.inspect_python_candidates", side_effect=[
+                  {"ready": False, "executable": None},
+                  {"ready": True, "executable": str(self.python)}]) as inspect,
+              patch("comfy_client.subprocess.Popen", return_value=Mock()) as spawn):
+            with self.assertRaisesRegex(RuntimeError, "匯入逾時或相依套件問題") as raised:
+                await self.client.ensure_running()
+            self.assertNotIn("另一台電腦", str(raised.exception))
+            self.assertEqual(inspect.call_count, 1)
+            spawn.assert_not_called()
+            self.assertFalse(self.client.is_starting)
+            ready.side_effect = [False] * 6 + [True]
+            await self.client.ensure_running()
+        self.assertEqual(inspect.call_count, 2)
+        self.assertTrue(all(call.kwargs["timeout"] == 180 for call in inspect.call_args_list))
+        spawn.assert_called_once()
+
+    async def test_remote_and_disabled_autostart_never_probe_local_python(self):
+        for mode, automatic in [("remote", True), ("local", False)]:
+            with self.subTest(mode=mode, automatic=automatic):
+                self.client.mode, self.client.auto_start_local = mode, automatic
+                with (patch.object(self.client, "is_ready", AsyncMock(return_value=False)),
+                      patch("comfy_client.inspect_python_candidates") as inspect,
+                      patch("comfy_client.subprocess.Popen") as spawn):
+                    with self.assertRaises(RuntimeError):
+                        await self.client.ensure_running()
+                inspect.assert_not_called()
+                spawn.assert_not_called()
 
 
 class ComfyClientRecoveryTests(unittest.IsolatedAsyncioTestCase):

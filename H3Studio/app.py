@@ -27,11 +27,12 @@ import numpy as np
 from aiohttp import web
 from PIL import Image, ImageOps
 
-from comfy_client import ComfyClient, ComfyJobMissingError
+from comfy_client import ComfyClient, ComfyExecutionError, ComfyJobMissingError
 from engine_prompt_presence import EnginePromptPresenceGuard
 from video_generation_errors import video_generation_error_fields
 from domain import CompiledRequest, RequestError, build_workflow, compile_request, compute_dimensions, required_asset_ids, TURBO_LORA_CANDIDATES, IMAGE_ONLY_LORA_FILENAMES, validate_runtime_inventory, resolve_video_vae
-from video_models import VIDEO_MODEL_H3, PIKA_LORA_FILENAMES, video_model_profiles
+from video_models import FREEVIDEO_PREVIEW_UNAVAILABLE, VIDEO_MODEL_H3, PIKA_LORA_FILENAMES, video_model_profiles
+from freevideo_preview_output import freevideo_staged_output, freevideo_staged_path
 from h3_media import prepare_media_payload, normalized_reference_video, reference_video_ids
 from h3_prompt_translation import H3PromptTranslator, original_h3_payload, prepare_h3_payload
 from shortfilm_batch import ShortFilmBatchManager, ShortFilmBatchError, generation_source
@@ -1271,7 +1272,7 @@ class JobManager:
 
     def _load_jobs(self) -> None:
         for path in JOB_DIR.glob("*.json"):
-            if path.name.endswith(".workflow.json") or path.name.endswith(".request.json"):
+            if path.name.endswith((".workflow.json", ".request.json", ".compiled.json")):
                 continue
             try:
                 job = json.loads(path.read_text(encoding="utf-8"))
@@ -1299,7 +1300,10 @@ class JobManager:
             self.jobs[job["id"]] = job
 
     def _persist(self, job: dict[str, Any]) -> None:
-        (JOB_DIR / f"{job['id']}.json").write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
+        target = JOB_DIR / f"{job['id']}.json"
+        temporary = target.with_suffix(".tmp")
+        temporary.write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(target)
 
     def update(self, job_id: str, **changes: Any) -> None:
         job = self.jobs[job_id]
@@ -1315,6 +1319,7 @@ class JobManager:
         hidden: bool = False,
         parent_job_id: str | None = None,
         segment_index: int | None = None,
+        refinement_source: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         job_id = uuid.uuid4().hex
         media = raw_request.get("media_preflight") or {}
@@ -1367,12 +1372,136 @@ class JobManager:
             "created_at": utc_now(),
             "updated_at": utc_now(),
         }
+        if refinement_source is not None:
+            job.update(freevideo_stage="refinement", freevideo_source_preview_id=refinement_source["id"],
+                       freevideo_engine_identity=refinement_source["freevideo_engine_identity"])
+        elif compiled.freevideo_preview_first:
+            job.update(freevideo_stage="preview", freevideo_engine_identity=self._freevideo_engine_identity())
+        (JOB_DIR / f"{job_id}.request.json").write_text(json.dumps(raw_request, ensure_ascii=False, indent=2), encoding="utf-8")
+        if job.get("freevideo_stage"):
+            # The second pass and restart recovery use the same confirmed recipe,
+            # even if the editor or the prompt compiler has changed since then.
+            (JOB_DIR / f"{job_id}.compiled.json").write_text(
+                json.dumps(asdict(compiled), ensure_ascii=False, indent=2), encoding="utf-8",
+            )
+        self._persist(job)
         self.jobs[job_id] = job
         self.cancel_events[job_id] = asyncio.Event()
-        self._persist(job)
-        (JOB_DIR / f"{job_id}.request.json").write_text(json.dumps(raw_request, ensure_ascii=False, indent=2), encoding="utf-8")
         self.tasks[job_id] = asyncio.create_task(self._run(job_id, compiled))
         return job
+
+    def _freevideo_engine_identity(self) -> str:
+        location = str(self.comfy.comfy_dir) if self.comfy.mode == "local" else ""
+        return review_digest([self.comfy.mode, self.comfy.base_url, location])
+
+    def _latest_refinement(self, preview_id: str) -> dict[str, Any] | None:
+        return max((record for record in self.jobs.values() if record.get("freevideo_source_preview_id") == preview_id),
+                   key=lambda record: (record["created_at"], record["id"]), default=None)
+
+    def _refinement_retryable(self, child: dict[str, Any]) -> bool:
+        task = self.tasks.get(child["id"])
+        return (not task or task.done()) and child.get("status") in {"failed", "cancelled", "interrupted"} and (
+            not child.get("freevideo_submission_started") or child.get("freevideo_refinement_retryable") is True
+        )
+
+    def public_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        if job.get("freevideo_stage") != "preview":
+            return job
+        child = self._latest_refinement(job["id"])
+        same_engine = job.get("freevideo_engine_identity") == self._freevideo_engine_identity()
+        refine_error = None
+        if not same_engine and job.get("status") == "completed":
+            refine_error = "請切回產生這份預覽的 GPU 引擎，再接續精修。"
+        elif child and child.get("status") in {"failed", "interrupted"} and not self._refinement_retryable(child):
+            refine_error = "這次精修的引擎結果尚未確認，請查看該筆精修工作。"
+        return {**job, "freevideo_refinement_job_id": child["id"] if child else None,
+                "freevideo_refinement_status": child["status"] if child else None,
+                "freevideo_refine_error": refine_error,
+                "freevideo_can_refine": (job.get("status") == "completed" and bool(job.get("output"))
+                    and bool(job.get("prompt_id")) and same_engine
+                    and (child is None or self._refinement_retryable(child)))}
+
+    def _load_compiled(self, job: dict[str, Any], request: dict[str, Any]) -> CompiledRequest:
+        if job.get("freevideo_stage"):
+            snapshot = json.loads((JOB_DIR / f"{job['id']}.compiled.json").read_text(encoding="utf-8"))
+            return compiled_from_review(snapshot)
+        return compile_request(request)
+
+    def create_freevideo_refinement(self, source_id: str) -> dict[str, Any]:
+        source = self.jobs.get(source_id)
+        if (not SAFE_ID.fullmatch(source_id) or not source or source.get("hidden")
+                or source.get("freevideo_stage") != "preview" or source.get("status") != "completed"
+                or not source.get("output") or not source.get("prompt_id")):
+            raise RequestError("請選擇已完成的 FreeVideo 預覽再接續精修。")
+        child = self._latest_refinement(source_id)
+        if child and not self._refinement_retryable(child):
+            return child
+        if source.get("freevideo_engine_identity") != self._freevideo_engine_identity():
+            raise RequestError("請切回產生這份預覽的 GPU 引擎，再接續精修。")
+        if self.comfy.mode == "local":
+            self._validate_local_freevideo_preview_files(source)
+        raw = json.loads((JOB_DIR / f"{source_id}.request.json").read_text(encoding="utf-8"))
+        compiled = self._load_compiled(source, raw)
+        raw["job_name"] = clean_job_name(source.get("name") or "FreeVideo")[:60] + " · 精修"
+        return self.create(compiled, raw, refinement_source=source)
+
+    def _validate_local_freevideo_preview_files(self, source: dict[str, Any]) -> None:
+        descriptor = source.get("output")
+        if not freevideo_staged_path(descriptor):
+            raise RequestError("找不到這份預覽的引擎原檔，請重新生成預覽。")
+        try:
+            video = self.comfy.output_path(descriptor)
+        except RuntimeError:
+            # A manually started ComfyUI can use an output-directory override.
+            # Only its FreeVideo node knows that directory; it verifies the
+            # original MP4 and its saved tensors again before starting pass two.
+            return
+        artifacts = video.with_suffix(".artifacts")
+        required = [video.parent / "comfy-request.json", video.with_suffix(".request.json"),
+                    artifacts / "first-pass.pt", artifacts / "conditioning.pt"]
+        requests = (("first-pass.engine.json", "video.json"), ("first-pass.json", "engine-request.json"))
+        if (not all(path.is_file() for path in required)
+                or not any(all((artifacts / name).is_file() for name in pair) for pair in requests)):
+            raise RequestError("預覽的採樣資料已移除，請重新生成預覽後再精修。")
+
+    def _freevideo_refinement_reused(self, output: dict[str, str]) -> bool | None:
+        if self.comfy.mode != "local":
+            return None
+        try:
+            path = self.comfy.output_path(output).with_suffix(".request.json")
+            if path.stat().st_size > 2 * 1024**2:
+                return None
+            report = json.loads(path.read_text(encoding="utf-8"))
+            reused = (report.get("upscaled_preview") or {}).get("first_pass_reused")
+            return reused if type(reused) is bool else None
+        except (OSError, RuntimeError, ValueError, AttributeError):
+            return None
+
+    def _refinement_workflow(self, job: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        source_id = job["freevideo_source_preview_id"]
+        source = self.jobs.get(source_id)
+        path = freevideo_staged_path(source.get("output")) if source else None
+        if not path or source.get("status") != "completed" or not source.get("prompt_id"):
+            raise RequestError("找不到這份預覽的引擎原檔，請重新生成預覽。")
+        saved = json.loads((JOB_DIR / f"{source_id}.workflow.json").read_text(encoding="utf-8"))
+        node = saved.get("2") or {}
+        frozen = node.get("inputs") or {}
+        if node.get("class_type") != "FreeVideoGenerate" or frozen.get("preview") is not True:
+            raise RequestError("找不到這份預覽的原始設定，請重新生成預覽。")
+        inputs = {key: value for key, value in frozen.items() if key != "media"}
+        inputs.update(preview=False, refine_from=path)
+        # FreeVideo restores the exported media and first-pass tensors from its
+        # own preview package. Reopening graph loaders would depend on assets
+        # that the user may already have moved or removed.
+        return {"2": {"class_type": "FreeVideoGenerate", "inputs": inputs,
+                      "_meta": {"title": "FreeVideo · 接續預覽精修"}}}, str(source["prompt_id"])
+
+    @staticmethod
+    def _find_job_output(job: dict[str, Any], history: dict[str, Any]) -> dict[str, str] | None:
+        stage = job.get("freevideo_stage")
+        if stage:
+            return freevideo_staged_output(history, stage="refine" if stage == "refinement" else stage)
+        return find_video_output(history)
 
     def create_replacement_batch(
         self,
@@ -1487,8 +1616,12 @@ class JobManager:
         metadata["filename"] = archive_path.name
         return {"frame_sequence": metadata}
 
-    async def cache_output(self, job_id: str, output: dict[str, str], suffix: str | None = None) -> Path:
-        content, _ = await self.comfy.fetch_output(output)
+    async def cache_output(self, job_id: str, output: dict[str, str], suffix: str | None = None,
+                           *, prompt_id: str | None = None) -> Path:
+        if prompt_id is None:
+            content, _ = await self.comfy.fetch_output(output)
+        else:
+            content, _ = await self.comfy.fetch_output(output, prompt_id=prompt_id)
         extension = suffix or Path(output["filename"]).suffix or ".mp4"
         path = OUTPUT_DIR / f"{job_id}{extension}"
         await asyncio.to_thread(path.write_bytes, content)
@@ -1503,8 +1636,14 @@ class JobManager:
         output: dict[str, str],
         history: dict[str, Any] | None = None,
     ) -> None:
-        continuation_path = await self.cache_output(job_id, output)
         job = self.jobs[job_id]
+        stage = job.get("freevideo_stage")
+        if stage:
+            if self._find_job_output(job, history) != output:
+                raise RequestError("引擎未回傳與這筆工作一致的 FreeVideo 成品資料。")
+            continuation_path = await self.cache_output(job_id, output, prompt_id=prompt_id)
+        else:
+            continuation_path = await self.cache_output(job_id, output)
         output_stem = str(job.get("output_stem") or output_filename_stem(job.get("name")))
         final_path = continuation_path
         final_duration: float | None = compiled.actual_duration
@@ -1522,6 +1661,20 @@ class JobManager:
             "output": output,
             **(history_execution_timing(history or {}) or self.finish_timing(job_id)),
         }
+        if stage == "preview":
+            summary = history["outputs"]["2"]["freevideo_summary"][0]
+            geometry = summary.get("preview_geometry")
+            geometry = geometry if isinstance(geometry, dict) else {}
+            width, height = geometry.get("width"), geometry.get("height")
+            if type(width) is not int or type(height) is not int or min(width, height) < 1:
+                measured = await asyncio.to_thread(probe_video, continuation_path)
+                width, height = measured["width"], measured["height"]
+            self.update(job_id, **updates, freevideo_preview_width=width, freevideo_preview_height=height)
+            return
+        if stage == "refinement":
+            reused = self._freevideo_refinement_reused(output)
+            if reused is not None:
+                updates["freevideo_first_pass_reused"] = reused
         if compiled.mode == "replace" and not job.get("parent_job_id"):
             self.update(job_id, progress=99, current_node="整理角色替換影片與完成聲音")
             source_id = job.get("replacement_source_asset_id") or (compiled.reference_videos[0] if compiled.reference_videos else None)
@@ -1622,6 +1775,8 @@ class JobManager:
         if (not job or not job.get("prompt_id") or job.get("status") in {"completed", "cancelled"}
                 or job.get("error_code") == "engine_job_missing"):
             return False
+        if job.get("freevideo_stage") and job.get("freevideo_engine_identity") != self._freevideo_engine_identity():
+            return False
         prompt_id = str(job["prompt_id"])
         self.cancel_events.setdefault(job_id, asyncio.Event())
         presence = EnginePromptPresenceGuard(prompt_id)
@@ -1644,13 +1799,13 @@ class JobManager:
             history = history if isinstance(history, dict) else {}
             state = self.comfy.history_state(history)
             if state == "success":
-                output = find_video_output(history)
+                output = self._find_job_output(job, history)
                 if not output:
                     self.update(job_id, status="failed", current_node=None, error="ComfyUI 已完成，但沒有回傳影片檔案。")
                     return False
                 try:
                     raw_request = json.loads((JOB_DIR / f"{job_id}.request.json").read_text(encoding="utf-8"))
-                    compiled = compile_request(raw_request)
+                    compiled = self._load_compiled(job, raw_request)
                     if job.get("face_repair"):
                         compiled = replace(compiled, face_repair=job["face_repair"],
                             width=job["width"], height=job["height"], length=job["face_repair"]["frames"],
@@ -1666,7 +1821,8 @@ class JobManager:
                 failure = video_generation_error_fields(
                     ComfyClient.history_exception(history), current_node=job.get("current_node"),
                 )
-                self.update(job_id, status="failed", current_node=None, **failure, **timing)
+                retry = {"freevideo_refinement_retryable": True} if job.get("freevideo_stage") == "refinement" else {}
+                self.update(job_id, status="failed", current_node=None, **failure, **timing, **retry)
                 return False
             if not wait:
                 return False
@@ -1753,12 +1909,16 @@ class JobManager:
         return await self.job_output_path(source_job)
 
     async def job_output_path(self, source_job: dict[str, Any]) -> Path:
+        if source_job.get("freevideo_stage") == "preview":
+            raise RequestError("這份影片是 FreeVideo 預覽，請先接續精修再使用成品。")
         cached = self.local_output_path(source_job)
         if cached:
             return cached
         try:
             return self.comfy.output_path(source_job["output"])
         except RuntimeError:
+            if source_job.get("freevideo_stage"):
+                return await self.cache_output(source_job["id"], source_job["output"], prompt_id=source_job["prompt_id"])
             return await self.cache_output(source_job["id"], source_job["output"])
 
     async def _prepare_replacement_segment_asset(
@@ -2130,11 +2290,14 @@ class JobManager:
     async def _run(self, job_id: str, compiled: CompiledRequest) -> None:
         cancel_event = self.cancel_events[job_id]
         workflow: dict[str, Any] = {}
+        job = self.jobs[job_id]
         try:
             async with self.gpu_lock:
                 if cancel_event.is_set():
                     raise asyncio.CancelledError
                 self.update(job_id, status="preparing", progress=0)
+                if job.get("freevideo_stage") and job.get("freevideo_engine_identity") != self._freevideo_engine_identity():
+                    raise RequestError("GPU 引擎已切換，請切回原本的引擎再執行。")
                 await self.comfy.ensure_running()
                 if compiled.face_repair:
                     capability = await repair_capabilities(self.comfy)
@@ -2162,7 +2325,8 @@ class JobManager:
                     if missing:
                         raise RequestError("目前運算引擎找不到自訂 LoRA：" + "、".join(missing) + "。請放入該引擎的 models/loras 後重新掃描。")
                 uploaded: dict[str, str] = {}
-                asset_ids = required_asset_ids(compiled)
+                refinement = job.get("freevideo_stage") == "refinement"
+                asset_ids = [] if refinement else required_asset_ids(compiled)
                 for index, asset_id in enumerate(asset_ids, start=1):
                     if cancel_event.is_set():
                         raise asyncio.CancelledError
@@ -2183,7 +2347,11 @@ class JobManager:
                     generation_started_at=generation_started_at.isoformat(),
                     output_stem=output_stem,
                 )
-                workflow = build_workflow(compiled, uploaded, output_stem, turbo_lora_name, custom_lora_names, video_vae_name=video_vae_name)
+                source_prompt_id = None
+                if refinement:
+                    workflow, source_prompt_id = self._refinement_workflow(job)
+                else:
+                    workflow = build_workflow(compiled, uploaded, output_stem, turbo_lora_name, custom_lora_names, video_vae_name=video_vae_name)
                 (JOB_DIR / f"{job_id}.workflow.json").write_text(json.dumps(workflow, ensure_ascii=False, indent=2), encoding="utf-8")
                 (JOB_DIR / f"{job_id}.prompt.txt").write_text(compiled.prompt, encoding="utf-8")
                 node_titles = {node_id: node.get("_meta", {}).get("title", node["class_type"]) for node_id, node in workflow.items()}
@@ -2204,8 +2372,11 @@ class JobManager:
                         changes["progress"] = max(5, event["progress"])
                     self.update(job_id, **changes)
 
-                prompt_id, history = await self.comfy.run_prompt(workflow, progress, cancel_event)
-                output = find_video_output(history)
+                if refinement:
+                    self.update(job_id, freevideo_submission_started=True)
+                kwargs = {"freevideo_preview_prompt_id": source_prompt_id} if source_prompt_id and self.comfy.mode == "remote" else {}
+                prompt_id, history = await self.comfy.run_prompt(workflow, progress, cancel_event, **kwargs)
+                output = self._find_job_output(job, history)
                 if not output:
                     raise RuntimeError("ComfyUI 已完成，但沒有回傳影片檔案。")
                 await self.complete_job(job_id, compiled, prompt_id, output, history)
@@ -2215,7 +2386,8 @@ class JobManager:
                         recovery_state="engine_missing", **self.finish_timing(job_id))
         except asyncio.CancelledError:
             if cancel_event.is_set():
-                self.update(job_id, status="cancelled", current_node=None, error="工作已取消。", **self.finish_timing(job_id))
+                retry = {"freevideo_refinement_retryable": True} if job.get("freevideo_stage") == "refinement" else {}
+                self.update(job_id, status="cancelled", current_node=None, error="工作已取消。", **self.finish_timing(job_id), **retry)
             else:
                 self.update(job_id, status="interrupted", current_node=None, error_code="service_interrupted",
                             recovery_state="unknown", error="Studio 服務已停止，原工作結果尚未確認；未取消引擎工作或重新送出生成。",
@@ -2224,7 +2396,10 @@ class JobManager:
             failure = video_generation_error_fields(
                 error, workflow=workflow, current_node=self.jobs[job_id].get("current_node"),
             )
-            self.update(job_id, status="failed", current_node=None, **failure, **self.finish_timing(job_id))
+            retry = {"freevideo_refinement_retryable": True} if (
+                job.get("freevideo_stage") == "refinement" and isinstance(error, ComfyExecutionError)
+            ) else {}
+            self.update(job_id, status="failed", current_node=None, **failure, **self.finish_timing(job_id), **retry)
 
     async def cancel(self, job_id: str) -> None:
         if job_id not in self.jobs:
@@ -2271,13 +2446,18 @@ class JobManager:
             task = self.tasks.get(related_id)
             if related.get("status") in active_statuses or (task and not task.done()):
                 raise RequestError("工作仍在執行，請先取消並等待狀態更新後再刪除。")
+            if (related.get("freevideo_stage") == "refinement" and related.get("freevideo_submission_started")
+                    and related.get("status") in {"failed", "interrupted"} and not self._refinement_retryable(related)):
+                raise RequestError("精修的引擎狀態尚未確認，請確認該筆工作停止後再刪除。")
 
         active_dependents = [
             candidate
             for candidate_id, candidate in self.jobs.items()
             if candidate_id not in related_ids
-            and str(candidate.get("continuation_source_job") or "") in related_ids
-            and candidate.get("status") in active_statuses
+            and any(str(candidate.get(field) or "") in related_ids
+                    for field in ("continuation_source_job", "freevideo_source_preview_id"))
+            and (candidate.get("status") in active_statuses
+                 or (candidate["id"] in self.tasks and not self.tasks[candidate["id"]].done()))
         ]
         if active_dependents:
             raise RequestError("這段影片正被另一筆生成工作使用，暫時不能刪除。")
@@ -2289,7 +2469,7 @@ class JobManager:
         for related_id in related_ids:
             if not SAFE_ID.fullmatch(related_id):
                 continue
-            for suffix in (".json", ".request.json", ".workflow.json", ".prompt.txt", ".preview"):
+            for suffix in (".json", ".request.json", ".compiled.json", ".workflow.json", ".prompt.txt", ".preview"):
                 path = (JOB_DIR / f"{related_id}{suffix}").resolve()
                 if path.parent == job_root and path.is_file():
                     path.unlink()
@@ -2411,6 +2591,15 @@ def create_app() -> web.Application:
             prepare_media_payload, payload, assets, probe_video, normalize_h3_reference_video,
         )
         return await prepare_h3_payload(app, prepared)
+
+    async def verify_freevideo_preview(compiled: CompiledRequest) -> None:
+        if not compiled.freevideo_preview_first:
+            return
+        try:
+            inventory = await comfy.model_inventory()
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, RuntimeError, ValueError) as error:
+            raise RequestError(FREEVIDEO_PREVIEW_UNAVAILABLE) from error
+        validate_runtime_inventory(compiled, inventory)
 
     app["prepare_generation_payload"] = prepare_generation_payload
     register_effect_routes(app, STATIC_DIR, DATA_DIR)
@@ -2955,6 +3144,9 @@ def create_app() -> web.Application:
             data = asdict(compiled)
             data["asset_count"] = len(required_asset_ids(compiled))
             data["prepared_payload"] = payload
+            if compiled.freevideo_preview_first:
+                await verify_freevideo_preview(compiled)
+                data["freevideo_preview_upscale_factor"] = 2
             data.update(reviews.issue(source_payload, payload, compiled))
             media = payload.get("media_preflight") or {}
             source_info = (media.get("videos") or {}).get(media.get("replacement_source_asset_id")) or {}
@@ -2973,7 +3165,7 @@ def create_app() -> web.Application:
         try:
             source_id = request.match_info["job_id"]
             source_job = jobs.jobs.get(source_id)
-            if not source_job or source_job.get("status") != "completed":
+            if not source_job or source_job.get("status") != "completed" or source_job.get("freevideo_stage") == "preview":
                 raise RequestError("請選擇已完成的影片進行臉部修復。")
             payload = await request.json()
             if not isinstance(payload, dict):
@@ -3032,6 +3224,7 @@ def create_app() -> web.Application:
             else:
                 payload = await prepare_generation_payload(submitted)
                 compiled = compile_request(payload)
+            await verify_freevideo_preview(compiled)
             for asset_id in required_asset_ids(compiled):
                 assets.path_for(asset_id)
             if compiled.continuation_source_asset:
@@ -3056,7 +3249,7 @@ def create_app() -> web.Application:
             check_review_context(context)
             job = jobs.create(compiled, payload)
             reviews.consume(review_token)
-            return web.json_response(job, status=202)
+            return web.json_response(jobs.public_job(job), status=202)
         except GenerationReviewError as error:
             reviews.release(review_token)
             return json_response_error(error, 409)
@@ -3071,7 +3264,9 @@ def create_app() -> web.Application:
                 job for job in records
                 if job.get("workspace") != "shortfilm" and not job.get("shortfilm_project_id")
             ]
-        ordered = sort_job_records(records)
+        elif request.query.get("workspace") == "editor":
+            records = [job for job in records if job.get("freevideo_stage") != "preview"]
+        ordered = sort_job_records(jobs.public_job(job) for job in records)
         if not any(key in request.query for key in ("page", "page_size", "q")):
             return web.json_response(ordered[:50])
         try:
@@ -3102,18 +3297,19 @@ def create_app() -> web.Application:
         ordered = sort_job_records(job for job in jobs.jobs.values() if not job.get("hidden"))
         return web.json_response([
             job for job in ordered if job.get("status") == "completed" and job.get("output")
+            and job.get("freevideo_stage") != "preview"
         ])
 
     async def get_job(request: web.Request) -> web.Response:
         job = jobs.jobs.get(request.match_info["job_id"])
         if not job:
             return json_response_error(RequestError("找不到工作。"), 404)
-        return web.json_response(job)
+        return web.json_response(jobs.public_job(job))
 
     async def cancel_job(request: web.Request) -> web.Response:
         try:
             await jobs.cancel(request.match_info["job_id"])
-            return web.json_response(jobs.jobs[request.match_info["job_id"]])
+            return web.json_response(jobs.public_job(jobs.jobs[request.match_info["job_id"]]))
         except RequestError as error:
             return json_response_error(error, 404)
         except QueueCancelError as error:
@@ -3124,6 +3320,17 @@ def create_app() -> web.Application:
             raw = await request.json() if request.can_read_body else {}
             return web.json_response(await jobs.resume_batch(request.match_info["job_id"], raw), status=202)
         except (RequestError, OSError, json.JSONDecodeError) as error:
+            return json_response_error(error, 409)
+
+    async def refine_freevideo_job(request: web.Request) -> web.Response:
+        try:
+            if request.content_type != "application/json":
+                raise RequestError("請確認這份預覽後再接續精修。")
+            payload = await request.clone(client_max_size=4096).json()
+            if not isinstance(payload, dict) or set(payload) != {"confirmed"} or payload["confirmed"] is not True:
+                raise RequestError("請確認這份預覽後再接續精修。")
+            return web.json_response(jobs.create_freevideo_refinement(request.match_info["job_id"]), status=202)
+        except (RequestError, OSError, ValueError, TypeError) as error:
             return json_response_error(error, 409)
 
     async def approve_job_review(request: web.Request) -> web.Response:
@@ -3150,7 +3357,7 @@ def create_app() -> web.Application:
         try:
             payload = await request.json()
             jobs.update(job_id, name=clean_job_name(payload.get("name")))
-            return web.json_response(jobs.jobs[job_id])
+            return web.json_response(jobs.public_job(jobs.jobs[job_id]))
         except (RequestError, json.JSONDecodeError) as error:
             return json_response_error(error)
 
@@ -3163,7 +3370,7 @@ def create_app() -> web.Application:
             if not isinstance(payload.get("favorite"), bool):
                 raise RequestError("我的最愛狀態格式錯誤。")
             jobs.update(job_id, favorite=payload["favorite"])
-            return web.json_response(jobs.jobs[job_id])
+            return web.json_response(jobs.public_job(jobs.jobs[job_id]))
         except (RequestError, json.JSONDecodeError) as error:
             return json_response_error(error)
 
@@ -3178,10 +3385,15 @@ def create_app() -> web.Application:
         try:
             raw_request = json.loads(request_path.read_text(encoding="utf-8"))
             prompt_path = JOB_DIR / f"{job_id}.prompt.txt"
-            if prompt_path.exists():
+            staged_recipe = {}
+            if job.get("freevideo_stage"):
+                frozen = jobs._load_compiled(job, raw_request)
+                compiled_prompt = frozen.prompt
+                staged_recipe = {"freevideo_mapping": frozen.mapping, "freevideo_seed": frozen.seed}
+            elif prompt_path.exists():
                 compiled_prompt = prompt_path.read_text(encoding="utf-8")
             else:
-                compiled_prompt = compile_request(raw_request).prompt
+                compiled_prompt = jobs._load_compiled(job, raw_request).prompt
             recipe_assets: dict[str, Any] = {}
             missing_assets: list[str] = []
             for asset_id in sorted(request_asset_ids(raw_request)):
@@ -3198,11 +3410,12 @@ def create_app() -> web.Application:
                 except (RequestError, OSError, json.JSONDecodeError):
                     missing_assets.append(asset_id)
             return web.json_response({
-                "job": job,
+                "job": jobs.public_job(job),
                 "request": raw_request,
                 "compiled_prompt": compiled_prompt,
                 "assets": recipe_assets,
                 "missing_assets": missing_assets,
+                **staged_recipe,
             })
         except (RequestError, OSError, json.JSONDecodeError) as error:
             return json_response_error(error)
@@ -3219,7 +3432,8 @@ def create_app() -> web.Application:
                 content = await asyncio.to_thread(cached.read_bytes)
                 content_type = mimetypes.guess_type(cached.name)[0] or "video/mp4"
             else:
-                content, content_type = await comfy.fetch_output(job["output"])
+                kwargs = {"prompt_id": job["prompt_id"]} if job.get("freevideo_stage") else {}
+                content, content_type = await comfy.fetch_output(job["output"], **kwargs)
             headers = {}
             if request.query.get("download") == "1":
                 stored_filename = Path(job.get("download_name") or job["output"]["filename"]).name
@@ -3543,6 +3757,7 @@ def create_app() -> web.Application:
     app.router.add_delete("/api/jobs/{job_id}", delete_job)
     app.router.add_post("/api/jobs/{job_id}/cancel", cancel_job)
     app.router.add_post("/api/jobs/{job_id}/resume", resume_job)
+    app.router.add_post("/api/jobs/{job_id}/refine", refine_freevideo_job)
     app.router.add_post("/api/jobs/{job_id}/approve", approve_job_review)
     app.router.add_post("/api/jobs/{job_id}/rename", rename_job)
     app.router.add_post("/api/jobs/{job_id}/favorite", favorite_job)

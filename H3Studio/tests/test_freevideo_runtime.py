@@ -3,6 +3,7 @@ import json
 import hashlib
 import io
 from pathlib import Path
+import socket
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -65,6 +66,71 @@ class FreeVideoRuntimeTests(unittest.TestCase):
             status = self.status()
         self.assertTrue(status["ready"])
         self.assertEqual(status["groups"], 1)
+        self.assertTrue(status["preview_compatible"])
+
+    def use_previous_release(self):
+        current = b"current pinned node"
+        previous = b"previous pinned node"
+        path = self.node / "node_version.py"
+        path.write_bytes(previous)
+        self.manifest.update(
+            release="v0.6.2", revision_files={"node_version.py": hashlib.sha256(current).hexdigest()},
+            previous_release={"source_revision": "c" * 40, "release": "previous",
+                              "revision_files": {"node_version.py": hashlib.sha256(previous).hexdigest()}},
+            prepared_revision="d" * 40,
+        )
+        self.receipt.update(source_revision="c" * 40, model_revision=self.manifest["model_revision"],
+                            prepared_revision=self.manifest["prepared_revision"])
+        self.write(self.install / "h3studio-install.json", self.receipt)
+        (self.node / ".git").mkdir()
+        return current
+
+    def test_verified_previous_release_keeps_normal_generation_but_not_preview(self):
+        current = self.use_previous_release()
+        status = self.status()
+        self.assertTrue(status["ready"])
+        self.assertFalse(status["preview_compatible"])
+        self.assertEqual(status["release"], "previous")
+        (self.node / "node_version.py").write_bytes(current)
+        self.assertFalse(self.status()["ready"])
+
+    def try_upgrade(self, *, fail_after_install=False):
+        current = self.use_previous_release()
+        def stage(directory, manifest, *, source_dir):
+            node = directory / "custom_nodes/FreeVideo"
+            (node / "freevideo_engine").mkdir(parents=True)
+            (node / "node_version.py").write_bytes(b"invalid" if fail_after_install else current)
+            self.write(node / "freevideo_engine/model_files.json", [
+                {"file": "decoder.safetensors", "bytes": 3}])
+            return node
+        with (patch.object(setup, "require_engine_stopped") as stopped,
+              patch.object(setup.platform, "system", return_value="Windows"),
+              patch.object(setup, "read_manifest", return_value=self.manifest),
+              patch.object(setup, "git_output", side_effect=["c" * 40, ""]),
+              patch.object(setup, "ensure_source", side_effect=stage),
+              patch.object(setup, "prefetch_gpu_wheels", side_effect=AssertionError("Upgrade cannot change runtime"))):
+            result = setup.upgrade(self.engine, self.install)
+        self.assertEqual(stopped.call_count, 2)
+        return result
+
+    def test_upgrade_reuses_verified_private_runtime_and_keeps_backup(self):
+        original_model = (self.pack / "weights.bin").read_bytes()
+        result = self.try_upgrade()
+        self.assertTrue(result["preview_compatible"])
+        self.assertEqual(result["source_revision"], "a" * 40)
+        backup = Path(result["upgrade_backup"])
+        self.assertFalse(backup.is_relative_to(self.node.parent))
+        self.assertEqual(json.loads((backup / "previous-install.json").read_bytes())["source_revision"], "c" * 40)
+        self.assertTrue((backup / "previous-node/comfyui.json").is_file())
+        self.assertEqual((self.pack / "weights.bin").read_bytes(), original_model)
+
+    def test_failed_migration_restores_previous_node_and_receipt(self):
+        with self.assertRaisesRegex(RuntimeError, "did not pass verification"):
+            self.try_upgrade(fail_after_install=True)
+        self.assertTrue(self.status()["ready"])
+        self.assertFalse(self.status()["preview_compatible"])
+        self.assertEqual((self.node / "node_version.py").read_bytes(), b"previous pinned node")
+        self.assertEqual(json.loads((self.install / "h3studio-install.json").read_bytes()), self.receipt)
 
     def test_ready_flag_alone_cannot_make_incomplete_setup_selectable(self):
         (self.install / "h3studio-install.json").unlink()
@@ -126,6 +192,23 @@ class FreeVideoRuntimeTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             setup.bind_installation(self.node, self.root / "other")
         self.assertEqual((self.node / "comfyui.json").read_bytes(), before)
+
+    @unittest.skipUnless(hasattr(socket, "SO_EXCLUSIVEADDRUSE"), "Windows loopback guard")
+    def test_upgrade_port_guard_rejects_a_bound_port_and_accepts_empty_loopback(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+            occupied.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            occupied.bind(("127.0.0.1", 0))
+            port = occupied.getsockname()[1]
+            with self.assertRaisesRegex(RuntimeError, "port is still occupied"):
+                setup.require_engine_stopped(f"http://127.0.0.1:{port}")
+        with patch.object(socket, "create_connection", side_effect=TimeoutError):
+            setup.require_engine_stopped(f"http://127.0.0.1:{port}")
+
+    def test_remote_timeout_cannot_confirm_engine_is_stopped(self):
+        with (patch.object(socket, "create_connection", side_effect=TimeoutError),
+              patch.object(socket, "socket", side_effect=AssertionError("No local bind for a remote host"))):
+            with self.assertRaisesRegex(RuntimeError, "Could not confirm"):
+                setup.require_engine_stopped("http://example.invalid:8188")
 
     def test_bootstrap_uses_isolated_root_and_never_starts_frontend(self):
         command = setup.bootstrap_command(Path(self.machine["python"]), self.node, self.engine, self.install)

@@ -2746,8 +2746,8 @@
     if (state.jobsLoading) return;
     state.jobsLoading = true; $("refreshJobs").disabled = true;
     try {
-      const data = await api(`/api/jobs?page=${state.jobPage}&page_size=12`), items = list(data, "jobs");
-      const completed = items.filter(job => job.status === "completed" && job.output);
+      const data = await api(`/api/jobs?page=${state.jobPage}&page_size=12&workspace=editor`), items = list(data, "jobs");
+      const completed = items.filter(job => job.status === "completed" && job.output && job.freevideo_stage !== "preview");
       $("jobList").innerHTML = completed.map(job => {
         const name = job.name || "生成作品 " + job.id.slice(0, 8);
         const thumbnail = `/api/jobs/${encodeURIComponent(job.id)}/thumbnail?v=${encodeURIComponent(job.updated_at || job.created_at || "")}`;

@@ -26,7 +26,7 @@ function fixture() {
     renderMgAnimation(){},renderReferences(){},renderStoryboards(){},uid:()=>'',
     setMode(mode){c.state.mode=mode;},async loadJobRecipe(){return c.recipe;},toast(){},
   });
-  for (const name of ['currentSettings','persistForm','restoreForm','videoModelSelectionError','videoModelHint','syncVideoModelStatus','rememberH3ModelSettings','changeVideoModel','syncQualityMode','syncShortFilmAcceleration','recipeAsset','originalGenerationRequest','applyJobRecipe','generationReviewPromptText']) {
+  for (const name of ['currentSettings','persistForm','restoreForm','videoModelSelectionError','videoModelHint','syncVideoModelStatus','rememberH3ModelSettings','changeVideoModel','freevideoPreviewSelectionError','syncQualityMode','syncShortFilmAcceleration','recipeAsset','originalGenerationRequest','applyJobRecipe','generationReviewPromptText']) {
     const start=source.search(new RegExp(`(?:async )?function ${name}\\(`));
     assert.notEqual(start,-1,name);
     vm.runInContext(source.slice(start,source.indexOf('\n}',start)+2),c);
@@ -190,6 +190,26 @@ test('FreeVideo quality survives reload and model switching without overwriting 
   assert.equal(element('#videoVae').value,'fp16');assert.equal(element('#memoryOptimization').checked,true);
   assert.equal(c.state.customLoras[0].name,'kept.safetensors');assert.equal(element('#freevideoQuality').value,'max');
   assert.equal(element('#freevideoQualityWrap').classes.has('hidden'),true);assert.equal(element('#videoVae').disabled,false);
+});
+
+test('FreeVideo staged preview stays opt-in and a model switch preserves its draft without sending it to H3',()=>{
+  const {c,element,storage}=fixture();
+  c.videoModelProfiles=[{id:'freevideo_vdn_h3',ready:true,freevideo_preview_supported:true}];
+  c.persistForm();element('#videoModel').value='freevideo_vdn_h3';c.changeVideoModel();
+  const control=element('#freevideoPreviewFirst');
+  assert.equal(control.disabled,false);
+  assert.equal(c.currentSettings().freevideo_preview_first,undefined);
+  control.checked=true;c.persistForm();
+  assert.equal(c.currentSettings().freevideo_preview_first,true);
+  element('#freevideoQuality').value='high';c.syncQualityMode(864,480);
+  assert.match(element('#freevideoPreviewFirstHint').textContent,/請選 Light 或 Medium.*取消勾選/);
+  assert.equal(control.disabled,false,'a retained preference can always be turned off');
+  element('#videoModel').value='h3';c.changeVideoModel();
+  assert.equal(c.currentSettings().freevideo_preview_first,undefined);
+  assert.equal(element('#freevideoPreviewFirstWrap').classes.has('hidden'),true);
+  control.checked=false;c.state=JSON.parse(storage.get('state'));c.restoreForm();
+  element('#videoModel').value='freevideo_vdn_h3';c.changeVideoModel();
+  assert.equal(control.checked,true);
 });
 
 test('FreeVideo history reuse restores its own quality and blocks an unready reference path',async()=>{

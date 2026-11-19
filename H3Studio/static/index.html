@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MiniMax H3 Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261030-sfx-layout">
+  <link rel="stylesheet" href="/static/styles.css?v=20261119-freevideo-preview">
   <link rel="stylesheet" href="/static/lora-help.css?v=20261005-lora-recommendations">
   <link rel="stylesheet" href="/static/workspace_ui.css?v=20261030-sfx">
 </head>
@@ -151,6 +151,7 @@
             <label>FreeVideo 品質<select id="freevideoQuality" aria-describedby="freevideoQualityHint"><option value="light">Light · 快速預覽</option><option value="medium" selected>Medium · 標準</option><option value="high">High · 精細</option><option value="max">Max · 極致</option></select></label>
             <div><strong>FreeVideo 專用生成設定</strong><span id="freevideoQualityHint">正在確認生成設定。</span></div>
           </div>
+          <label id="freevideoPreviewFirstWrap" class="check-option hidden"><input id="freevideoPreviewFirst" type="checkbox" aria-describedby="freevideoPreviewFirstHint" disabled><span><strong>先看預覽，確認後接續精修</strong><small id="freevideoPreviewFirstHint">正在檢查引擎是否支援接續精修。</small></span></label>
           <div id="qualityBuiltinLoraHelp" class="lora-builtin-help"></div>
           <details class="settings-optional"><summary>進階品質、動態與完成後處理</summary>
           <div id="videoVaeWrap" class="quality-selector">
@@ -957,7 +958,7 @@ non_diegetic_music: ...</pre></div>
   <script src="/static/lora-help.js?v=20261005-lora-recommendations"></script>
   <script src="/static/shortfilm_persistence.js?v=20261017-ux"></script>
   <script src="/static/audio_workspace.js?v=20261017-ux"></script>
-  <script src="/static/app.js?v=20261111-freevideo"></script>
+  <script src="/static/app.js?v=20261119-freevideo-preview"></script>
   <script src="/static/sfx.js?v=20261030-sfx"></script>
   <script src="/static/face-repair.js?v=20260917-face-repair"></script>
   <script src="/static/workspace_ui.js?v=20261104-effects"></script>

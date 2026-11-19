@@ -48,6 +48,15 @@ def _required_path(value, *, directory=False) -> Path:
     return path.resolve()
 
 
+def verify_source_files(node: Path, manifest: dict, release: dict) -> None:
+    node = node.resolve()
+    files = {**manifest["source_files"], **release.get("revision_files", {})}
+    for name, checksum in files.items():
+        source_file = (node / name).resolve()
+        if not source_file.is_relative_to(node) or file_sha256(source_file) != checksum:
+            raise ValueError("Pinned FreeVideo source or dependency metadata changed.")
+
+
 def freevideo_runtime_status(comfy_dir: Path) -> dict:
     """Return availability only for an installation verified by our installer.
 
@@ -55,22 +64,24 @@ def freevideo_runtime_status(comfy_dir: Path) -> dict:
     manifest and each packed group size so a missing/partial model cannot become
     selectable merely because a machine.json says ready.
     """
-    result = {"ready": False, "error": "FreeVideo／VDN-H3 尚未安裝，請在 GPU 主機執行 setup_freevideo.bat。"}
+    result = {"ready": False, "preview_compatible": False,
+              "error": "FreeVideo／VDN-H3 尚未安裝，請在 GPU 主機執行 setup_freevideo.bat。"}
     try:
         manifest = read_manifest()
         node = Path(comfy_dir).resolve() / "custom_nodes" / manifest["node_directory"]
         binding = _json(node / "comfyui.json")
         root = _required_path(binding.get("installation"), directory=True)
-        result.update(root=str(root), source_revision=manifest["source_revision"])
+        result.update(root=str(root))
         receipt = _json(root / "h3studio-install.json")
-        if (receipt.get("source_revision") != manifest["source_revision"]
-                or receipt.get("status") != "verified"
+        if (receipt.get("status") != "verified"
                 or receipt.get("prepared_manifest_sha256") != manifest["prepared_manifest_sha256"]):
             raise ValueError("Unverified installation.")
-        for name, checksum in manifest["source_files"].items():
-            source_file = (node / name).resolve()
-            if not source_file.is_relative_to(node.resolve()) or file_sha256(source_file) != checksum:
-                raise ValueError("Pinned dependency metadata changed.")
+        source_revision = receipt.get("source_revision")
+        current = source_revision == manifest["source_revision"]
+        release = manifest if current else manifest.get("previous_release")
+        if not release or source_revision != release["source_revision"]:
+            raise ValueError("Unverified FreeVideo revision.")
+        verify_source_files(node, manifest, release)
         machine = _json(root / "machine.json")
         if machine.get("ready") is not True or any(not machine.get(key) for key in REQUIRED_MACHINE_KEYS):
             raise ValueError("Incomplete machine configuration.")
@@ -112,7 +123,8 @@ def freevideo_runtime_status(comfy_dir: Path) -> dict:
             path = (cache / name).resolve()
             if not path.is_relative_to(cache) or not path.is_file() or path.stat().st_size != size:
                 raise ValueError("Missing or partial model group.")
-        result.update(ready=True, error=None, prepared_format=machine["prepared_format"],
+        result.update(ready=True, error=None, source_revision=source_revision, release=release.get("release"),
+                      preview_compatible=current, prepared_format=machine["prepared_format"],
                       model_revision=machine["model_revision"], groups=len(groups))
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         if result.get("root"):

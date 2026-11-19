@@ -41,20 +41,22 @@ def check_python_executable(
 def inspect_python_candidates(
     candidates: Iterable[Path],
     required_imports: Iterable[str] = (),
+    *,
+    timeout: int = 60,
 ) -> dict[str, object]:
     checked: list[dict[str, object]] = []
     for candidate in candidates:
         path = Path(candidate)
         exists = path.is_file()
-        ready, detail = check_python_executable(path, required_imports) if exists else (False, "找不到檔案")
+        ready, detail = check_python_executable(path, required_imports, timeout=timeout) if exists else (False, "找不到檔案")
         item = {"path": str(path), "exists": exists, "ready": ready, "detail": detail}
         checked.append(item)
         if ready:
             return {"ready": True, "executable": str(path), "detail": detail, "candidates": checked}
-    copied_but_invalid = any(bool(item["exists"]) for item in checked)
+    existing_but_unready = any(bool(item["exists"]) for item in checked)
     return {
         "ready": False,
         "executable": None,
-        "detail": "偵測到不可執行的搬移環境" if copied_but_invalid else "尚未建立 Python 環境",
+        "detail": "Python 環境檢查未通過，可能是匯入逾時或相依套件問題" if existing_but_unready else "尚未建立 Python 環境",
         "candidates": checked,
     }

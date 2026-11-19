@@ -759,7 +759,7 @@ class EditorStore:
             name = job.get("name") or "MOSS 音效"
         else:
             job = self.jobs.jobs.get(source_id)
-            if job is None or job.get("status") != "completed":
+            if job is None or job.get("status") != "completed" or job.get("freevideo_stage") == "preview":
                 raise EditorError("找不到已完成的影片工作。", 404)
             path = self.jobs.local_output_path(job)
             if path is None:

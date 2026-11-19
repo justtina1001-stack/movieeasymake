@@ -17,6 +17,7 @@ from aiohttp import web
 
 from queue_snapshot import fetch_queue_snapshot
 from queue_cancel import QueueCancelError, cancel_queue_prompt
+from freevideo_preview_output import freevideo_preview_api_ready, freevideo_staged_output, freevideo_staged_path
 
 
 SAFE_NAME = re.compile(r"[^\w\-\u4e00-\u9fff]+", re.UNICODE)
@@ -163,6 +164,22 @@ class GatewayStore:
     def owns_prompt(self, prompt_id: str, user_id: str) -> bool:
         entry = self.state.get("prompt_owners", {}).get(prompt_id)
         return isinstance(entry, dict) and entry.get("user_id") == user_id
+
+    def freevideo_output(self, prompt_id: str, user_id: str) -> tuple[str, dict[str, str]] | None:
+        if not self.owns_prompt(prompt_id, user_id):
+            return None
+        saved = self.state["prompt_owners"][prompt_id].get("freevideo_output")
+        if not isinstance(saved, dict):
+            return None
+        stage, output = saved.get("stage"), saved.get("output")
+        if stage in ("preview", "refine") and freevideo_staged_path(output):
+            return stage, output
+        return None
+
+    def record_freevideo_output(self, prompt_id: str, user_id: str, stage: str, output: dict[str, str]) -> None:
+        if self.owns_prompt(prompt_id, user_id):
+            self.state["prompt_owners"][prompt_id]["freevideo_output"] = {"stage": stage, "output": output}
+            self.save_state()
 
     def update_settings(self, enabled: bool, port: Any) -> None:
         try:
@@ -358,7 +375,10 @@ class SharedComfyGateway:
                         ready = isinstance(state, dict) and state.get("ready") is True
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, UnicodeError):
             pass
-        return web.json_response({"ready": ready}, headers={"Cache-Control": "no-store"})
+        result = {"ready": ready}
+        if ready and await freevideo_preview_api_ready(self.upstream_url):
+            result["preview_supported"] = True
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def proxy_upload(self, request: web.Request) -> web.Response:
         user = self._authenticated_user(request)
@@ -429,10 +449,13 @@ class SharedComfyGateway:
                     or any(part in {"", ".", ".."} or part.rstrip(" .") != part for part in name.split("/"))):
                 raise GatewayError("FreeVideo 只能讀取這個使用者經 Gateway 上傳的素材，不可使用絕對路徑或跨使用者路徑。")
 
-    def _rewrite_workflow(self, workflow: dict[str, Any], user_id: str) -> dict[str, Any]:
+    def _rewrite_workflow(
+        self, workflow: dict[str, Any], user_id: str, *, freevideo_refine_from: str | None = None,
+    ) -> dict[str, Any]:
         rewritten = json.loads(json.dumps(workflow))
         prefix = f"H3Gateway/{user_id}/"
-        for node in rewritten.values():
+        matched_refinement = False
+        for node_id, node in rewritten.items():
             if not isinstance(node, dict):
                 continue
             class_type = str(node.get("class_type") or "")
@@ -444,28 +467,69 @@ class SharedComfyGateway:
             if class_type == "FreeVideoMedia":
                 self._validate_freevideo_media(inputs, prefix)
             if class_type == "FreeVideoGenerate":
-                for field in ("refine_from", "continue_from"):
-                    value = inputs.get(field)
-                    if value is not None and (not isinstance(value, str) or value.strip()):
-                        raise GatewayError("遠端 FreeVideo 尚未開放從既有輸出續算；請使用這次經 Gateway 上傳的首尾圖片或參考素材。")
+                continuation = inputs.get("continue_from")
+                if continuation is not None and (not isinstance(continuation, str) or continuation.strip()):
+                    raise GatewayError("遠端 FreeVideo 尚未開放從既有影片延長。")
+                refinement = inputs.get("refine_from")
+                if refinement is not None and (not isinstance(refinement, str) or refinement.strip()):
+                    if (node_id != "2" or not freevideo_refine_from or refinement != freevideo_refine_from
+                            or inputs.get("preview") is not False or inputs.get("two_pass") is not True):
+                        raise GatewayError("只能接續已確認的本人 FreeVideo 預覽。")
+                    inputs["refine_from"] = freevideo_refine_from
+                    matched_refinement = True
             if class_type in {"LoadImage", "LoadVideo", "LoadAudio"}:
                 for field in ("image", "file", "audio"):
                     value = inputs.get(field)
                     if isinstance(value, str) and not value.replace("\\", "/").startswith(prefix):
                         raise GatewayError("工作流嘗試讀取其他使用者或未經 Gateway 上傳的素材。")
+        if freevideo_refine_from and not matched_refinement:
+            raise GatewayError("缺少對應的 FreeVideo 精修設定。")
         return rewritten
+
+    async def _owned_freevideo_output(
+        self, prompt_id: Any, user_id: str,
+    ) -> tuple[str, dict[str, str]] | None:
+        if (not isinstance(prompt_id, str)
+                or not re.fullmatch(r"[0-9a-fA-F-]{32,36}", prompt_id)
+                or not self.store.owns_prompt(prompt_id, user_id)):
+            return None
+        saved = self.store.freevideo_output(prompt_id, user_id)
+        if saved is not None:
+            return saved
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15), trust_env=False) as session:
+                async with session.get(f"{self.upstream_url}/history/{prompt_id}", allow_redirects=False) as response:
+                    if response.status != 200:
+                        return None
+                    history = await response.json()
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, UnicodeError):
+            return None
+        entry = history.get(prompt_id) if isinstance(history, dict) else None
+        for stage in ("preview", "refine"):
+            output = freevideo_staged_output(entry, stage=stage)
+            if output is not None:
+                self.store.record_freevideo_output(prompt_id, user_id, stage, output)
+                return stage, output
+        return None
 
     async def proxy_prompt(self, request: web.Request) -> web.Response:
         user = self._authenticated_user(request)
         try:
             payload = await request.json()
-            workflow = payload.get("prompt")
+            workflow = payload.get("prompt") if isinstance(payload, dict) else None
             if not isinstance(workflow, dict):
                 raise GatewayError("ComfyUI 工作流格式錯誤。")
+            preview_prompt_id = payload.pop("h3studio_freevideo_preview_prompt_id", None)
+            refined_path = None
+            if preview_prompt_id is not None:
+                owned = await self._owned_freevideo_output(preview_prompt_id, str(user["id"]))
+                if owned is None or owned[0] != "preview":
+                    raise GatewayError("找不到可以接續精修的本人 FreeVideo 預覽。")
+                refined_path = freevideo_staged_path(owned[1])
             original_client_id = str(payload.get("client_id") or uuid.uuid4().hex)
             forwarded = {
                 **payload,
-                "prompt": self._rewrite_workflow(workflow, str(user["id"])),
+                "prompt": self._rewrite_workflow(workflow, str(user["id"]), freevideo_refine_from=refined_path),
                 "client_id": self._mapped_client_id(str(user["id"]), original_client_id),
             }
             async with self.submit_lock:
@@ -497,11 +561,18 @@ class SharedComfyGateway:
         user = self._authenticated_user(request)
         subfolder = str(request.query.get("subfolder") or "").replace("\\", "/").strip("/")
         required_prefix = f"H3Gateway/{user['id']}"
+        params = request.query
         if not (subfolder == required_prefix or subfolder.startswith(required_prefix + "/")):
-            raise web.HTTPNotFound(text='{"error":"找不到這個輸出檔案。"}', content_type="application/json")
+            supplied = {key: request.query.get(key) for key in ("subfolder", "filename", "type")}
+            owned = None
+            if freevideo_staged_path(supplied):
+                owned = await self._owned_freevideo_output(request.headers.get("X-H3-Prompt-ID"), str(user["id"]))
+            if owned is None or supplied != owned[1]:
+                raise web.HTTPNotFound(text='{"error":"找不到這個輸出檔案。"}', content_type="application/json")
+            params = owned[1]
         timeout = aiohttp.ClientTimeout(total=1800)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(f"{self.upstream_url}/view", params=request.query) as response:
+            async with session.get(f"{self.upstream_url}/view", params=params) as response:
                 headers = {}
                 if response.headers.get("Content-Length"):
                     headers["Content-Length"] = response.headers["Content-Length"]

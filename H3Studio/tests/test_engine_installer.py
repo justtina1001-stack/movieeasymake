@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from engine_installer import ALL_MODEL_FILES, InstallerError, installer_preflight, model_state, resolve_install_target
 from runtime_env import check_python_executable, inspect_python_candidates
@@ -19,7 +19,37 @@ class EngineInstallerTests(unittest.TestCase):
             copied_python.write_bytes(b"not a portable Python executable")
             state = inspect_python_candidates([copied_python])
             self.assertFalse(state["ready"])
-            self.assertEqual(state["detail"], "偵測到不可執行的搬移環境")
+            self.assertEqual(state["detail"], "Python 環境檢查未通過，可能是匯入逾時或相依套件問題")
+
+    def test_candidate_probe_keeps_default_timeout_for_existing_callers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            candidate = Path(folder) / "python.exe"
+            candidate.touch()
+            with patch("runtime_env.check_python_executable", return_value=(True, "ready")) as check:
+                self.assertTrue(inspect_python_candidates([candidate], ("json",))["ready"])
+            check.assert_called_once_with(candidate, ("json",), timeout=60)
+
+    def test_explicit_timeout_is_forwarded_until_first_ready_candidate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            candidates = [Path(folder) / f"python-{index}.exe" for index in range(3)]
+            for candidate in candidates:
+                candidate.touch()
+            with patch("runtime_env.check_python_executable", side_effect=[
+                    (False, "import timed out"), (True, "ready")]) as check:
+                result = inspect_python_candidates(candidates, ("torch",), timeout=180)
+            self.assertEqual(result["executable"], str(candidates[1]))
+            self.assertEqual(check.call_args_list, [
+                call(candidates[0], ("torch",), timeout=180),
+                call(candidates[1], ("torch",), timeout=180),
+            ])
+
+    def test_missing_candidates_do_not_run_import_checks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with patch("runtime_env.check_python_executable") as check:
+                state = inspect_python_candidates([Path(folder) / "missing.exe"], ("torch",), timeout=180)
+            self.assertFalse(state["ready"])
+            self.assertEqual(state["detail"], "尚未建立 Python 環境")
+            check.assert_not_called()
 
     def test_install_target_is_resolved_and_drive_root_is_rejected(self):
         with tempfile.TemporaryDirectory() as folder:

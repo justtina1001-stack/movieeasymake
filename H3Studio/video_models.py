@@ -13,7 +13,7 @@ VIDEO_MODELS = (VIDEO_MODEL_H3, VIDEO_MODEL_FAST, VIDEO_MODEL_PIKA, VIDEO_MODEL_
 VIDEO_MODES = ("t2v", "fl2va", "r2v", "replace", "extend", "symbol_loop", "popup_panel", "mg_animation")
 REFERENCE_VIDEO_MODES = ("r2v", "replace", "popup_panel", "mg_animation")
 FIXED_RECIPE_MODELS = (VIDEO_MODEL_FAST, VIDEO_MODEL_PIKA, VIDEO_MODEL_REF_PATCH, VIDEO_MODEL_FREEVIDEO)
-# Pinned FreeVideo v0.5-era tiers.py recipes. Weight placement is managed by its
+# FreeVideo tiers. Weight placement is managed by its
 # isolated worker; none of the native-H3 sampling or VAE patches are layered on.
 FREEVIDEO_QUALITY_RECIPES = {
     "light": {"two_pass": True, "base_steps": 8, "refine_steps": 3, "step_cache": "none", "upscale_factor": "2"},
@@ -23,6 +23,9 @@ FREEVIDEO_QUALITY_RECIPES = {
 }
 FREEVIDEO_REFERENCE_WARNING = "VDN-H3 的多模態參考屬實驗功能，作者未以參考任務訓練底模；角色一致性、聲線與嘴型需檢查生成結果。"
 FREEVIDEO_QUALITIES = tuple(FREEVIDEO_QUALITY_RECIPES)
+FREEVIDEO_PREVIEW_MODES = ("t2v", "fl2va", "r2v")
+FREEVIDEO_PREVIEW_QUALITIES = tuple(name for name, recipe in FREEVIDEO_QUALITY_RECIPES.items() if recipe["two_pass"])
+FREEVIDEO_PREVIEW_UNAVAILABLE = "這個運算引擎尚未準備好 FreeVideo 預覽與精修；請確認 GPU 主機已載入相容版本。"
 PIKA_LORA_FILENAMES = {
     "fl2va": "pika_h3_flex_fl2va_v1_bf16.safetensors",
     "ref2va": "pika_h3_flex_ref2va_v1_bf16.safetensors",
@@ -166,6 +169,16 @@ def freevideo_node_support(schemas):
         return False
 
 
+def freevideo_preview_node_support(schemas):
+    generate = schemas.get("FreeVideoGenerate", {})
+    try:
+        return (freevideo_node_support(schemas)
+                and _input(generate, "refine_from")[:1] == ["STRING"]
+                and list(generate.get("output", []))[:2] == ["VIDEO", "STRING"])
+    except (TypeError, AttributeError):
+        return False
+
+
 def video_model_profiles(inventory):
     inventory = inventory if isinstance(inventory, dict) else {}
     shared = bool(inventory.get("text_encoder") and inventory.get("audio_vae") and inventory.get("video_vae"))
@@ -218,6 +231,7 @@ def video_model_profiles(inventory):
         {"id": VIDEO_MODEL_FREEVIDEO, "label": "FreeVideo／VDN-H3", "ready": freevideo_error is None,
          "modes": list(VIDEO_MODES), "mode_ready": {mode: freevideo_error is None for mode in VIDEO_MODES},
          "error": freevideo_error, "fixed_steps": None, "freevideo_quality_supported": True,
+         "freevideo_preview_supported": freevideo_error is None and inventory.get("freevideo_preview_supported") is True,
          "freevideo_quality_modes": list(FREEVIDEO_QUALITY_RECIPES), "quality_modes_supported": False,
          "custom_loras_supported": False, "memory_optimization_supported": False,
          "video_vae_supported": False, "storyboard_image_guides_supported": False,

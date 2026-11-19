@@ -12,6 +12,7 @@ from typing import Any
 from video_models import (FASTH3_FILENAME, FASTH3_STEPS, VIDEO_MODEL_FAST, VIDEO_MODEL_H3,
                           VIDEO_MODEL_PIKA, VIDEO_MODEL_REF_PATCH,
                           VIDEO_MODEL_FREEVIDEO, FREEVIDEO_QUALITY_RECIPES, FREEVIDEO_REFERENCE_WARNING,
+                          FREEVIDEO_PREVIEW_MODES, FREEVIDEO_PREVIEW_QUALITIES, FREEVIDEO_PREVIEW_UNAVAILABLE,
                           normalize_freevideo_quality,
                           REFERENCE_VIDEO_MODES, PIKA_LORA_FILENAMES, PIKA_STEPS, PIKA_SIGMAS,
                           PIKA_SIGMAS_TEXT, REF_PATCH_FILENAME, normalize_video_model, video_model_profiles)
@@ -159,6 +160,7 @@ class CompiledRequest:
     model_adapter_strength: float = 0.0
     manual_sigmas: list[float] = field(default_factory=list)
     freevideo_quality: str = "medium"
+    freevideo_preview_first: bool = False
 
 
 def resolve_video_vae(compiled: CompiledRequest, inventory: dict[str, bool]) -> str | None:
@@ -197,6 +199,8 @@ def validate_runtime_inventory(compiled: CompiledRequest, inventory: dict[str, b
         profile = next(item for item in video_model_profiles(inventory) if item["id"] == VIDEO_MODEL_FREEVIDEO)
         if not profile["mode_ready"].get(compiled.mode):
             raise RequestError(profile["error"] or "FreeVideo 尚未準備好。")
+        if compiled.freevideo_preview_first and not profile["freevideo_preview_supported"]:
+            raise RequestError(FREEVIDEO_PREVIEW_UNAVAILABLE)
         resolve_video_vae(compiled, inventory)
         return
     if compiled.video_model == VIDEO_MODEL_FAST:
@@ -518,6 +522,15 @@ def compile_request(payload: dict[str, Any]) -> CompiledRequest:
         freevideo_quality = "medium"
     if video_model == VIDEO_MODEL_FREEVIDEO and video_vae != "auto":
         raise RequestError("FreeVideo 使用獨立執行環境管理影片解碼，請將影片 VAE 設為自動。")
+    freevideo_preview_first = payload.get("freevideo_preview_first", False)
+    if type(freevideo_preview_first) is not bool:
+        raise RequestError("先看預覽的設定必須為開啟或關閉。")
+    if freevideo_preview_first:
+        if video_model != VIDEO_MODEL_FREEVIDEO or freevideo_quality not in FREEVIDEO_PREVIEW_QUALITIES:
+            raise RequestError("先看預覽需要選擇 FreeVideo Light 或 Medium。")
+        if (mode not in FREEVIDEO_PREVIEW_MODES or payload.get("prompt_profile") == "shortfilm"
+                or payload.get("shortfilm_project_id")):
+            raise RequestError("先看預覽可用於快速生成的文字、首尾幀與多模態參考模式。")
 
     aspect_ratio = _clean_text(payload.get("aspect_ratio")) or "16:9"
     megapixels = _safe_float(payload.get("megapixels"), 0.4)
@@ -1171,6 +1184,7 @@ def compile_request(payload: dict[str, Any]) -> CompiledRequest:
         model_adapter_strength=model_adapter_strength,
         manual_sigmas=manual_sigmas,
         freevideo_quality=freevideo_quality,
+        freevideo_preview_first=freevideo_preview_first,
     )
 
 
@@ -1228,11 +1242,16 @@ def _build_freevideo_workflow(
         if compiled.last_image:
             rows.append(media(compiled.last_image, "last"))
 
+    if compiled.freevideo_preview_first and (not recipe["two_pass"] or compiled.mode not in FREEVIDEO_PREVIEW_MODES):
+        raise RequestError("這個 FreeVideo 配方無法執行預覽與精修。")
     generate_inputs = {
         "text": compiled.prompt, "width": compiled.width, "height": compiled.height,
         "seconds": compiled.actual_duration, "frames": compiled.length, "seed": compiled.seed,
-        **recipe, "force_regenerate": True, "preview": False,
+        **recipe, "force_regenerate": True, "preview": compiled.freevideo_preview_first,
     }
+    if compiled.freevideo_preview_first:
+        # v0.6.2 uses the quick 2x plan for both stages even in Medium.
+        generate_inputs["upscale_factor"] = "2"
     workflow: dict[str, Any] = {}
     if rows:
         workflow["1"] = {"class_type": "FreeVideoMedia", "inputs": {"assets": json.dumps(rows, ensure_ascii=False)},
@@ -1240,6 +1259,9 @@ def _build_freevideo_workflow(
         generate_inputs["media"] = ["1", 0]
     workflow["2"] = {"class_type": "FreeVideoGenerate", "inputs": generate_inputs,
                      "_meta": {"title": "FreeVideo／VDN-H3 · " + compiled.freevideo_quality}}
+    if compiled.freevideo_preview_first:
+        # FreeVideo's original output is paired with its first-pass latents.
+        return workflow
     workflow["3"] = {"class_type": "SaveVideo", "inputs": {
         "video": ["2", 0], "filename_prefix": f"H3Studio/{output_stem}", "format": "auto", "codec": "auto",
     }, "_meta": {"title": "Save FreeVideo Video"}}

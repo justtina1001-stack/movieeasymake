@@ -21,13 +21,14 @@ from domain import TURBO_LORA_CANDIDATES, VIDEO_VAE_FILENAMES
 from video_models import (FASTH3_FILENAME, FASTH3_SIZE, VIDEO_MODEL_FAST, PIKA_LORA_FILENAMES,
                           PIKA_LORA_SIZE, REF_PATCH_FILENAME, REF_PATCH_SIZE, blackwell_device,
                           fasth3_node_support, input_choices, pika_node_support, ref_patch_node_support,
-                          freevideo_node_support)
+                          freevideo_node_support, freevideo_preview_node_support)
 
 from settings import ConnectionSettings
 from runtime_env import inspect_python_candidates
 from queue_snapshot import fetch_queue_snapshot
 from queue_cancel import cancel_queue_prompt
 from engine_prompt_presence import EnginePromptPresenceGuard, ComfyJobMissingError
+from freevideo_preview_output import freevideo_preview_api_ready
 
 
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -133,13 +134,14 @@ class ComfyClient:
                 inspect_python_candidates,
                 python_candidates,
                 ("torch",),
+                timeout=180,
             )
             python = Path(str(environment["executable"])) if environment["ready"] else None
             if python is None or not (self.comfy_dir / "main.py").exists():
                 if (self.comfy_dir / "main.py").exists() and any(candidate.is_file() for candidate in python_candidates):
                     raise RuntimeError(
-                        "ComfyUI 的 Python 環境來自另一台電腦，目前無法執行。"
-                        "請在引擎設定中執行本機引擎修復；模型與影片不會被刪除。"
+                        "ComfyUI 的 Python 環境檢查未通過，可能是匯入逾時或相依套件問題。"
+                        "請稍後重試，或在引擎設定中檢查本機環境。"
                     )
                 raise RuntimeError("找不到 ComfyUI 主程式或 Python 環境，請在引擎設定中確認本機 ComfyUI 資料夾。")
             self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -219,7 +221,8 @@ class ComfyClient:
                        "video_vae_int8_supported": False, "fasth3_blackwell": False,
                        "fasth3_core_supported": False, "fasth3_nodes_ready": False,
                        "pika_nodes_ready": False, "ref_patch_nodes_ready": False,
-                       "freevideo_nodes_ready": False, "freevideo_runtime_ready": False})
+                       "freevideo_nodes_ready": False, "freevideo_runtime_ready": False,
+                       "freevideo_preview_supported": False})
         capability_nodes = (
             "H3MemoryOptimization", "H3SparseAttention", "BlockSparseAttention", "MiniMaxH3SigmaShift",
             "MiniMaxH3ImageToVideo", "MiniMaxH3ReferenceToVideo", "MiniMaxH3AddGuide",
@@ -260,12 +263,15 @@ class ComfyClient:
         result["pika_nodes_ready"] = pika_node_support(schemas)
         result["ref_patch_nodes_ready"] = ref_patch_node_support(schemas)
         result["freevideo_nodes_ready"] = freevideo_node_support(schemas)
+        preview_nodes = freevideo_preview_node_support(schemas)
         if result["freevideo_nodes_ready"]:
             if self.mode == "local":
                 try:
                     from freevideo_runtime import freevideo_runtime_status
                     runtime = await asyncio.to_thread(freevideo_runtime_status, self.comfy_dir)
                     result["freevideo_runtime_ready"] = isinstance(runtime, dict) and runtime.get("ready") is True
+                    if result["freevideo_runtime_ready"] and preview_nodes and runtime.get("preview_compatible") is True:
+                        result["freevideo_preview_supported"] = await freevideo_preview_api_ready(base_url, headers=headers)
                     if not result["freevideo_runtime_ready"]:
                         result["freevideo_runtime_error"] = str(runtime.get("error") or "FreeVideo 獨立環境尚未完成。") if isinstance(runtime, dict) else "FreeVideo 獨立環境尚未完成。"
                 except (ImportError, OSError, ValueError, TypeError, KeyError):
@@ -280,6 +286,8 @@ class ComfyClient:
                             if response.status == 200:
                                 runtime = await response.json()
                                 result["freevideo_runtime_ready"] = isinstance(runtime, dict) and runtime.get("ready") is True
+                                result["freevideo_preview_supported"] = (result["freevideo_runtime_ready"]
+                                    and preview_nodes and runtime.get("preview_supported") is True)
                 except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, UnicodeError):
                     pass
                 if not result["freevideo_runtime_ready"]:
@@ -487,10 +495,15 @@ class ComfyClient:
         workflow: dict[str, Any],
         callback: ProgressCallback,
         cancel_event: asyncio.Event,
+        *,
+        freevideo_preview_prompt_id: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
         freevideo_nodes = {str(node_id) for node_id, node in workflow.items()
                            if isinstance(node, dict) and node.get("class_type") == "FreeVideoGenerate"}
         client_id = uuid.uuid4().hex
+        submission = {"prompt": workflow, "client_id": client_id}
+        if self.mode == "remote" and freevideo_preview_prompt_id is not None:
+            submission["h3studio_freevideo_preview_prompt_id"] = freevideo_preview_prompt_id
         ws_url = self.base_url.replace("http://", "ws://").replace("https://", "wss://")
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=None)
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -499,7 +512,7 @@ class ComfyClient:
                     raise asyncio.CancelledError
                 async with session.post(
                     f"{self.base_url}/prompt",
-                    json={"prompt": workflow, "client_id": client_id},
+                    json=submission,
                     headers=self.auth_headers(),
                 ) as response:
                     result = await response.json()
@@ -662,9 +675,16 @@ class ComfyClient:
             valid_count = False
         if valid_count:
             percent = round(min(1.0, done / total) * 100, 1)
+        reuse = {}
+        if data.get("stage") == "first_pass_reused":
+            label = "沿用已完成的第一階段，接續精修"
+            reuse["freevideo_first_pass_reused"] = True
+        elif data.get("stage") == "preview_mismatch":
+            label = "預覽與目前引擎設定不同，引擎重新採樣第一階段"
+            reuse["freevideo_first_pass_reused"] = False
         detail = "FreeVideo · " + label + (f" · 階段進度 {percent:g}%" if percent is not None else "")
         return {"status": "running", "progress": None, "progress_scope": "phase", "phase_progress": percent,
-                "freevideo_phase": phase, "freevideo_phase_label": label, "current_node": detail}
+                "freevideo_phase": phase, "freevideo_phase_label": label, "current_node": detail, **reuse}
 
     @staticmethod
     def decode_preview_message(data: bytes) -> tuple[bytes, str] | None:
@@ -690,14 +710,14 @@ class ComfyClient:
     async def interrupt(self, prompt_id: str | None = None) -> bool:
         return await cancel_queue_prompt(self.base_url, prompt_id, headers=self.auth_headers(prompt_id))
 
-    async def fetch_output(self, output: dict[str, str]) -> tuple[bytes, str]:
+    async def fetch_output(self, output: dict[str, str], *, prompt_id: str | None = None) -> tuple[bytes, str]:
         query = urlencode({
             "filename": output["filename"],
             "subfolder": output.get("subfolder", ""),
             "type": output.get("type", "output"),
         })
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=600)) as session:
-            async with session.get(f"{self.base_url}/view?{query}", headers=self.auth_headers()) as response:
+            async with session.get(f"{self.base_url}/view?{query}", headers=self.auth_headers(prompt_id)) as response:
                 if response.status != 200:
                     raise RuntimeError("無法讀取輸出影片。")
                 return await response.read(), response.headers.get("Content-Type", "video/mp4")

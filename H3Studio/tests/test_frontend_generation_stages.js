@@ -25,6 +25,7 @@ function fixture() {
   };
   const c = vm.createContext({
     $: element, structuredClone, state: {mode:'t2v'}, modeLabels: {t2v:'文字生成'}, generationPreflight: null, generationReview: null,
+    videoModelSupported: false, videoModelProfiles: [], expandedJobIds: new Set(), freevideoRefinementRequests: new Set(),
     input: {mode:'t2v', prompt:'A character waves.', seed:1}, calls: [], messages: [], confirmations: [], allowFallback: true,
     collectPayload: () => structuredClone(c.input), currentSettings: () => structuredClone(c.input),
     promptKeywords: () => [], persistForm() {}, saveState() {}, updateSummary() {}, renderLoraPanels() {},
@@ -33,9 +34,9 @@ function fixture() {
     toast(message) { c.messages.push(message); }, async loadJobs() { if (c.listFailed) throw new Error('list offline'); },
     async api(url, options) { c.calls.push({url, payload:JSON.parse(options.body)}); return url === '/api/compile' ? prep.promise : submission.promise; },
   });
-  const names = ['setButtonBusy','escapeHtml','originalGenerationRequest','validateReplacementSourceCompilation',
+  const names = ['setButtonBusy','escapeHtml','originalGenerationRequest','validateReplacementSourceCompilation','videoModelSelectionError','freevideoPreviewSelectionError',
     'generationPreflightSignature','showGenerationPreflight','prepareGeneration','showGenerationStage',
-    'finishGenerationReview','chooseGenerationOriginal','generationReviewPromptText','requestGenerationReview','compilePreview','renderVideo','restoreForm','changeQualityMode'];
+    'finishGenerationReview','chooseGenerationOriginal','generationReviewPromptText','requestGenerationReview','compilePreview','renderVideo','restoreForm','changeQualityMode','loadJobRecipe','reviewFreevideoRefinement'];
   for (const name of names) {
     const start = source.search(new RegExp(`(?:async )?function ${name}\\(`));
     assert.notEqual(start, -1, name);
@@ -161,6 +162,63 @@ test('missing receipt blocks old hosts and does not open an approvable dialog', 
   f.prep.resolve(compiled); await running;
   assert.equal(f.c.calls.length, 1); assert.match(f.element('#generationPreparationStatus').textContent, /尚未提供稿件確認/);
   assert.notEqual(f.element('#generationReviewDialog').open, true);
+});
+
+function chooseFreevideoPreview(f) {
+  const model='freevideo_vdn_h3';
+  f.element('#videoModel').value=model;
+  f.element('#freevideoPreviewFirst').checked=true;
+  f.c.videoModelSupported=true;
+  f.c.videoModelProfiles=[{id:model,ready:true,modes:['t2v'],freevideo_preview_supported:true}];
+  Object.assign(f.c.input,{video_model:model,freevideo_quality:'medium',freevideo_preview_first:true});
+}
+
+test('FreeVideo preview requires the host to confirm the staged request and sends that exact approval', async () => {
+  const f=fixture();chooseFreevideoPreview(f);
+  const running=f.c.renderVideo();
+  f.prep.resolve({...f.compiled(),freevideo_preview_first:true,freevideo_preview_upscale_factor:2});await f.flush();
+  assert.equal(f.c.calls.length,1);
+  assert.match(f.element('#approveGenerationReview').textContent,/生成預覽/);
+  assert.match(f.element('#generationReviewSummary').textContent,/8 步.*第一階段預覽/);
+  assert.match(f.element('#generationReviewSummary').textContent,/精修成品尺寸：864 × 480/);
+  f.c.finishGenerationReview('approve');f.submission.resolve({id:'preview-one',freevideo_stage:'preview'});await running;
+  assert.equal(f.c.calls[1].payload.freevideo_preview_first,true);
+  assert.equal(f.c.calls[1].payload.review_receipt,'receipt-one');
+  assert.equal(f.c.expandedJobIds.has('preview-one'),true);
+  assert.equal(f.element('#renderButton').label.textContent,'開始生成預覽');
+});
+
+test('a stale host cannot turn the requested FreeVideo preview into a regular full render', async () => {
+  const f=fixture();chooseFreevideoPreview(f);
+  const running=f.c.renderVideo();
+  f.prep.resolve(f.compiled());await running;
+  assert.deepEqual(f.c.calls.map(call=>call.url),['/api/compile']);
+  assert.notEqual(f.element('#generationReviewDialog').open,true);
+  assert.match(f.element('#generationPreparationStatus').textContent,/尚未提供 FreeVideo 預覽續算/);
+});
+
+test('FreeVideo refinement shows the frozen source, waits for confirmation, and submits only once',async()=>{
+  const f=fixture(), previewId='a'.repeat(32), childId='b'.repeat(32);
+  f.c.api=async (url,options={})=>{
+    f.c.calls.push({url,payload:options.body ? JSON.parse(options.body) : null});
+    if (url.endsWith('/recipe')) return {compiled_prompt:'The frozen prompt.',request:{seed:321}};
+    if (options.method==='POST') return {id:childId,status:'queued'};
+    return {id:previewId,status:'completed',video_model:'freevideo_vdn_h3',freevideo_quality:'medium',freevideo_stage:'preview',
+      freevideo_can_refine:true,freevideo_preview_width:576,freevideo_preview_height:320,width:864,height:480,duration:5.167};
+  };
+  const opening=f.c.reviewFreevideoRefinement(previewId);await f.flush();
+  assert.equal(await f.c.reviewFreevideoRefinement(previewId),null);
+  assert.deepEqual(f.c.calls.map(call=>call.url),[`/api/jobs/${previewId}`,`/api/jobs/${previewId}/recipe`]);
+  assert.equal(f.element('#generationReviewPrompt').textContent,'The frozen prompt.');
+  assert.match(f.element('#generationReviewSummary').textContent,/Seed：321[\s\S]*576×320/);
+  assert.equal(f.element('#approveGenerationReview').textContent,'確認預覽並接續精修');
+  f.c.finishGenerationReview('cancel');await opening;
+  assert.equal(f.c.calls.length,2);
+  const approved=f.c.reviewFreevideoRefinement(previewId);await f.flush();
+  f.c.finishGenerationReview('approve');f.c.finishGenerationReview('approve');await approved;
+  assert.deepEqual(f.c.calls.filter(call=>call.payload),[{url:`/api/jobs/${previewId}/refine`,payload:{confirmed:true}}]);
+  assert.equal(f.c.expandedJobIds.has(childId),true);
+  assert.equal(f.c.freevideoRefinementRequests.size,0);
 });
 
 test('preview followed by generation keeps the same seed, translation and receipt despite automatic seed mode', async () => {

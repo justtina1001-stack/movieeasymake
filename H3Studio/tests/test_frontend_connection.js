@@ -128,7 +128,7 @@ function historyFixture() {
   const elements=new Map(), reads=[];
   const el=key=>{if(!elements.has(key))elements.set(key,{innerHTML:'',textContent:'',disabled:false,classList:{toggle(){}}});return elements.get(key);};
   const context=vm.createContext({jobsLoading:false,jobsPoll:null,jobSearch:'',jobPage:1,jobTotalPages:3,lastJobOptionsLoad:Date.now(),lastJobsSignature:'',
-    $:el,$$:()=>[],console:{warn(){}},expandedJobIds:new Set(),modeLabels:{t2v:'文生影片'},
+    $:el,$$:()=>[],console:{warn(){}},expandedJobIds:new Set(),freevideoRefinementRequests:new Set(),modeLabels:{t2v:'文生影片'},
     renderContinuationJobs(){},jobExecutionLabel:()=>'',queueJobBadgeHtml:()=>'',queueJobProgressHtml:()=>'',batchSegmentsHtml:()=>'',videoJobErrorHtml:()=>'',escapeHtml:String,
     api(url){if(url==='/api/jobs/options')return Promise.resolve([]);const wait=deferred();reads.push({url,...wait});return wait.promise;},
   });
@@ -164,6 +164,21 @@ test('a forced refresh during the same video query performs one follow-up read b
   f.reads[1].resolve({items:[historyJob('new-job','剛送出的工作')],page:1,total_pages:1,total:1});
   await Promise.all([first,latest]);
   assert.equal(ready,true);assert.match(f.el('#jobList').innerHTML,/new-job/);assert.equal(f.reads.length,2);
+});
+
+test('completed FreeVideo previews stay playable and refinable without appearing as final editor footage',async()=>{
+  const f=historyFixture(), running=f.context.loadJobs();
+  const preview={...historyJob('preview-job','測試預覽'),video_model:'freevideo_vdn_h3',freevideo_stage:'preview',
+    freevideo_can_refine:true,freevideo_preview_width:576,freevideo_preview_height:320};
+  const finished={...historyJob('refined-job','測試精修'),video_model:'freevideo_vdn_h3',freevideo_stage:'refinement',freevideo_source_preview_id:'preview-job'};
+  f.reads[0].resolve({items:[preview,finished],page:1,total_pages:1,total:2});await running;
+  const html=f.el('#jobList').innerHTML;
+  assert.match(html,/data-job-refine="preview-job"/);
+  assert.match(html,/第一階段預覽 · 576×320/);
+  assert.match(html,/data-src="\/api\/jobs\/preview-job\/video" aria-label="第一階段影片預覽"/);
+  assert.doesNotMatch(html,/\/editor\?job=preview-job/);
+  assert.match(html,/\/editor\?job=refined-job/);
+  assert.match(html,/data-job-linked-video="preview-job"/);
 });
 
 test('a query changed while continuation options load cannot commit the old page or old cards',async()=>{

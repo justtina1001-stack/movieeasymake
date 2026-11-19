@@ -1,9 +1,26 @@
 {
   "schema_version": 1,
-  "version": "2026.11.11-freevideo-1",
+  "version": "2026.11.19-freevideo-1",
   "source_url": "https://github.com/FlashML-org/FreeVideo.git",
-  "source_revision": "5fe4c02a529612927275a2e9f95e6b3203359133",
-  "release": "v0.5.0 plus upstream fixes",
+  "source_revision": "271441aee3a5b092d2c8c9222701fa225510bad1",
+  "source_tag": "v0.6.2",
+  "release": "v0.6.2",
+  "revision_files": {
+    "__init__.py": "76dbe46747ce0221b3a355a179351ef6d742647dc2df2d61c728b2f697211272",
+    "freevideo_engine/comfy_nodes.py": "8dc8e930e6bf24e79422b0b2a684046d5833a0f1e91c4e08038b0ff2d0f39363",
+    "freevideo_engine/comfy_bridge.py": "a298b23dbe2b7f2f343fa8792ff5c4d6a9cdda60813192e9ce0209f40f2218c0",
+    "freevideo_engine/release_notes.json": "684ef6ee34ef121095334e8a5c45da304c6fff4b1491c908dda9809fcecc9808"
+  },
+  "previous_release": {
+    "source_revision": "5fe4c02a529612927275a2e9f95e6b3203359133",
+    "release": "v0.5.0 plus upstream fixes",
+    "revision_files": {
+      "__init__.py": "5305782da4771ec7119e49d8b3e3f06a86b2ddc2d8b33c907f1a37becd144a34",
+      "freevideo_engine/comfy_nodes.py": "5746a2ed931a7cbfb9f2a8f9a453a4e869b968eb7398661e833e9be9f5e25564",
+      "freevideo_engine/comfy_bridge.py": "48cfa38da3d6d12f4d895393c716e4cd28945016e20fdfef48a8d5d96e231cd7",
+      "freevideo_engine/release_notes.json": "1e777b18ae3ce90fe584f26f1de924c2a415f776bb883ba5e5c4ec162f8d5c95"
+    }
+  },
   "node_directory": "FreeVideo",
   "minimum_python": "3.12",
   "prepared_format": "int8_convrot",

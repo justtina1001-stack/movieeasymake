@@ -84,6 +84,7 @@ let engineStartingAt = 0;
 let keyframePrepareVersion = 0;
 let generationPreflight = null;
 let generationReview = null;
+const freevideoRefinementRequests = new Set();
 const shortFilmReviewCache = new Map();
 let connectionSettings = null;
 const connectionUrlMemory = H3AudioWorkspace.createConnectionMemory();
@@ -1251,6 +1252,7 @@ function currentSettings() {
   return {
     video_model: model,
     freevideo_quality: freevideoQuality,
+    ...(model === "freevideo_vdn_h3" && $("#freevideoPreviewFirst")?.checked === true ? { freevideo_preview_first: true } : {}),
     custom_loras: fixed ? [] : state.customLoras || [],
     aspect_ratio: $("#aspectRatio").value,
     megapixels: Number($("#megapixels").value),
@@ -1276,7 +1278,7 @@ function currentSettings() {
 }
 
 function persistForm() {
-  state.form = { ...currentSettings(), native_scheduler_version: 1 };
+  state.form = { ...currentSettings(), freevideo_preview_first: $("#freevideoPreviewFirst")?.checked === true, native_scheduler_version: 1 };
   saveState();
 }
 
@@ -1316,6 +1318,7 @@ function restoreForm() {
   if (hasRetime) $("#retimeDuration").value = form.retime_duration;
   $("#retimeDuration").disabled = !hasRetime;
   $("#exportFrames").checked = form.export_frames === true;
+  if ($("#freevideoPreviewFirst")) $("#freevideoPreviewFirst").checked = form.freevideo_preview_first === true;
   // Existing drafts retain their old graph; only a fresh form opts in by default.
   $("#memoryOptimization").checked = state.form ? form.memory_optimization === true : true;
 }
@@ -1483,12 +1486,20 @@ function turboProfile(width, height, qualityMode = $("#qualityMode").value, refe
   };
 }
 
+function freevideoPreviewSelectionError(quality, mode) {
+  if (!["light", "medium"].includes(quality)) return "請選 Light 或 Medium 使用兩階段預覽。";
+  if (!["t2v", "fl2va", "r2v"].includes(mode)) return "目前支援文字、首尾幀與多模態參考生成。";
+  if (videoModelProfiles.find(item => item.id === "freevideo_vdn_h3")?.freevideo_preview_supported !== true) return "目前引擎未提供預覽續算。請檢查 FreeVideo 版本和連線。";
+  return "";
+}
+
 function syncQualityMode(width, height) {
   const select = $("#qualityMode");
   const referenceMode = isReferenceMode();
   const model = $("#videoModel")?.value || "h3";
   const freevideo = model === "freevideo_vdn_h3";
   $("#freevideoQualityWrap")?.classList?.toggle("hidden", !freevideo);
+  $("#freevideoPreviewFirstWrap")?.classList?.toggle("hidden", !freevideo);
   for (const id of ["h3QualityWrap", "qualityBuiltinLoraHelp", "nativeSamplingWrap", "videoVaeWrap", "memoryOptimizationWrap"]) $(`#${id}`)?.classList?.toggle("hidden", freevideo);
   $("#videoVae").disabled = freevideo;
   if (freevideo) {
@@ -1497,6 +1508,14 @@ function syncQualityMode(width, height) {
     for (const id of ["steps", "scheduler", "refImageSize", "memoryOptimization"]) $(`#${id}`).disabled = true;
     $("#memoryOptimization").checked = false;
     const quality = $("#freevideoQuality")?.value || "medium";
+    const preview = $("#freevideoPreviewFirst");
+    if (preview) {
+      const reason = freevideoPreviewSelectionError(quality, state.mode);
+      preview.disabled = Boolean(reason) && !preview.checked;
+      $("#freevideoPreviewFirstHint").textContent = reason
+        ? `${reason}${preview.checked ? " 若要直接生成，請取消勾選。" : ""}`
+        : "Light 與 Medium 的預覽續算共用兩階段設定。滿意後從工作卡接續精修，沿用這次的稿件、素材與 Seed。";
+    }
     $("#freevideoQualityHint").textContent = ({ light: "Light：兩階段 8＋3 步，適合先確認構圖與動態；小尺寸時可能與 Medium 使用相同實際計畫。", medium: "Medium：兩階段 8＋3 步，要求較大的第一階段；小尺寸時可能與 Light 相同，不保證更多細節或更慢，以作者實際計畫為準。", high: "High：單階段 16 步，搭配作者的音畫快取；適合比較細節與動態。", max: "Max：單階段 20 步，搭配作者的音畫快取；通常需要較長時間。" })[quality] || "請選擇 FreeVideo 品質，送出前會顯示實際生成設定。";
     $("#qualityModeTitle").textContent = "FreeVideo 專用生成設定";
     $("#qualityModeHint").textContent = $("#freevideoQualityHint").textContent;
@@ -1658,6 +1677,11 @@ function updateSummary() {
   const retimeSuffix = validRetime ? ` → 節奏版 ${retimeDuration.toFixed(2)} 秒` : "";
   const frameSuffix = $("#exportFrames").checked ? " · 自動輸出 PNG 連續圖" : "";
   $("#dimensionPreview").textContent = `預計輸出 ${width} × ${height} · 24 FPS · 約 ${displayDuration.toFixed(2)} 秒${segmentSuffix}${retimeSuffix}${frameSuffix}`;
+  const renderButton = $("#renderButton");
+  if (renderButton?.getAttribute?.("aria-busy") !== "true") {
+    const label = renderButton?.querySelector?.("span");
+    if (label) label.textContent = $("#videoModel")?.value === "freevideo_vdn_h3" && $("#freevideoPreviewFirst")?.checked ? "開始生成預覽" : "開始生成影片";
+  }
   $("#summaryMode").textContent = modeLabels[state.mode];
   $("#summarySize").textContent = `${width} × ${height}`;
   $("#summaryDuration").textContent = validRetime ? `原始 ${displayDuration.toFixed(2)} 秒 → 節奏 ${retimeDuration.toFixed(2)} 秒` : `約 ${displayDuration.toFixed(2)} 秒${segmentSuffix}`;
@@ -2096,6 +2120,7 @@ function showGenerationPreflight(compiled) {
     ["生成方式", modes[compiled.official_mode] || modeLabels[state.mode] || "依目前設定"],
     ["實際片長", Number.isFinite(duration) && duration > 0 ? `${duration.toFixed(2)} 秒` : "依目前設定"],
     ["參考素材", `${Number(compiled.asset_count || 0)} 個`],
+    ...(compiled.freevideo_preview_first === true ? [["影片流程", "先生成預覽，確認後接續精修"]] : []),
     ...(languageStatus ? [["敘述整理", languageStatus]] : []),
   ].map(([label, value]) => `<div><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join("");
   const labels = { character: "角色", creature: "動物／生物", object: "物件", background: "背景", style: "風格", motion: "動作", effect: "特效", replacement_source: "原角色" };
@@ -2113,6 +2138,10 @@ function showGenerationPreflight(compiled) {
 }
 
 async function prepareGeneration(payload, reuse = true) {
+  if (payload.freevideo_preview_first === true) {
+    const reason = freevideoPreviewSelectionError(payload.freevideo_quality, payload.mode);
+    if (reason) throw new Error(`${reason} 若要直接生成，請取消勾選。`);
+  }
   const signature = generationPreflightSignature(payload);
   let compiled;
   const cached = generationPreflight?.compiled;
@@ -2125,6 +2154,10 @@ async function prepareGeneration(payload, reuse = true) {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
     });
     validateReplacementSourceCompilation(payload, compiled);
+    if (payload.freevideo_preview_first === true &&
+        (compiled.freevideo_preview_first !== true || compiled.prepared_payload?.freevideo_preview_first !== true)) {
+      throw new Error("主機尚未提供 FreeVideo 預覽續算，影片尚未送出。請更新並重新啟動 Studio。");
+    }
     generationPreflight = { signature, compiled };
   }
   showGenerationPreflight(compiled);
@@ -2150,7 +2183,7 @@ function finishGenerationReview(choice) {
 function chooseGenerationOriginal() {
   if (!generationReview?.needsOriginalChoice) return;
   generationReview.originalChosen = true;
-  $("#generationReviewLanguageStatus").textContent = "已選擇使用原文。請檢查下方完整稿件，再按「確認稿件並生成」。";
+  $("#generationReviewLanguageStatus").textContent = `已選擇使用原文。請檢查下方完整稿件，再按「${$("#approveGenerationReview").textContent}」。`;
   $("#approveGenerationReview").disabled = false;
 }
 
@@ -2158,15 +2191,24 @@ function generationReviewPromptText(compiled, payload = {}) {
   const model = ({ h3: "MiniMax H3", fasth3_omni_nvfp4: "FastH3-Omni NVFP4", pika_h3_flex: "Pika H3 Flex", h3_ref_patch: "H3 FL2VA + Ref Patch", freevideo_vdn_h3: "FreeVideo／VDN-H3" })[compiled.video_model || payload.video_model || "h3"] || "未知影片模型";
   const quality = compiled.quality_mode || payload.quality_mode || "native";
   const freevideo = (compiled.video_model || payload.video_model) === "freevideo_vdn_h3";
+  const freevideoPreview = freevideo && compiled.freevideo_preview_first === true;
+  const freevideoRefinement = freevideo && compiled.freevideo_stage === "refinement";
+  const staged = freevideoPreview || freevideoRefinement;
   const freevideoQuality = compiled.freevideo_quality || payload.freevideo_quality || "medium";
   const qualityLabel = freevideo ? ({ light: "FreeVideo Light · 快速預覽", medium: "FreeVideo Medium · 標準", high: "FreeVideo High · 精細", max: "FreeVideo Max · 極致" })[freevideoQuality] || freevideoQuality : ({ native: "原生／模型專用設定", turbo: "Turbo 快速預覽 · 自動適配", turbo_fast: "FL2VA Turbo · 4 步 v1.1", turbo_quality: "FL2VA Turbo · 8 步 v1.0", turbo_audio: "FL2VA Turbo · 4 步 v1.2", turbo_ref_quality: "Ref Turbo · 8 步 v1.0", turbo_fast_v13: "FL2VA Turbo · 4 步 v1.3", turbo_quality_v11: "FL2VA Turbo · 8 步 v1.1", turbo_ref_fast_v10: "Ref Turbo · 4 步 v1.0", turbo_ref_quality_v11: "Ref Turbo · 8 步 v1.1", turbo_sla: "實驗性 Turbo-SLA", sparse_experimental: "實驗性稀疏加速" })[quality] || quality;
-  const stepsLabel = freevideo ? ({ light: "8＋3 步（兩階段）", medium: "8＋3 步（兩階段）", high: "16 步（單階段）", max: "20 步（單階段）" })[freevideoQuality] || "依 FreeVideo 品質設定" : `${compiled.steps ?? payload.steps ?? "依模型設定"}${Number.isFinite(compiled.steps ?? payload.steps) ? " 步" : ""}`;
+  const stepsLabel = freevideoPreview ? "8 步（第一階段預覽）" : freevideoRefinement ? "3 步（接續精修）" : freevideo ? ({ light: "8＋3 步（兩階段）", medium: "8＋3 步（兩階段）", high: "16 步（單階段）", max: "20 步（單階段）" })[freevideoQuality] || "依 FreeVideo 品質設定" : `${compiled.steps ?? payload.steps ?? "依模型設定"}${Number.isFinite(compiled.steps ?? payload.steps) ? " 步" : ""}`;
   const adapter = compiled.model_adapter || compiled.turbo_lora;
-  const settings = [`模型：${model}`, `生成品質：${qualityLabel}`, `採樣步數：${stepsLabel}`, ...(freevideo && ["light", "medium"].includes(freevideoQuality) ? ["品質提醒：小尺寸的 Light／Medium 可能使用相同計畫，實際尺寸依作者保護規則調整，不保證品質或速度差異。"] : []), ...(adapter ? [`內建組件：${String(adapter).split(/[\\/]/).pop()}`] : []), ...(compiled.scheduler === "manual" ? ["時間表：作者專用設定"] : []), `片長：${compiled.actual_duration ?? compiled.duration ?? payload.duration ?? "依設定"} 秒`, `尺寸：${compiled.width || "?"} × ${compiled.height || "?"}`, `Seed：${compiled.seed ?? payload.seed ?? "依保存設定"}`];
+  const settings = [`模型：${model}`, `生成品質：${staged ? "FreeVideo 共用兩階段設定" : qualityLabel}`, `採樣步數：${stepsLabel}`, ...(freevideo && !staged && ["light", "medium"].includes(freevideoQuality) ? ["品質提醒：小尺寸的 Light／Medium 可能使用相同計畫，實際尺寸依作者保護規則調整，不保證品質或速度差異。"] : []), ...(adapter ? [`內建組件：${String(adapter).split(/[\\/]/).pop()}`] : []), ...(compiled.scheduler === "manual" ? ["時間表：作者專用設定"] : []), `片長：${compiled.actual_duration ?? compiled.duration ?? payload.duration ?? "依設定"} 秒`, `${staged ? "精修成品尺寸" : "尺寸"}：${compiled.width || "?"} × ${compiled.height || "?"}`, `Seed：${compiled.seed ?? payload.seed ?? "依保存設定"}`];
   const mapping = Array.isArray(compiled.mapping) ? compiled.mapping : [];
   const warnings = Array.isArray(compiled.warnings) ? compiled.warnings : [];
   const materials = mapping.map(item => `${item.alias || "參考素材"} → ${[item.subject_tag, ...(item.picture_tags || []), ...(item.video_tags || []), ...(item.video_audio_tags || []), item.audio_tag].filter(Boolean).join("、") || "文字設定"}`);
-  return `${settings.join("\n")}\n\n素材對應：\n${materials.length ? materials.join("\n") : "依首尾圖片／文字設定"}\n\n${warnings.length ? `生成提醒：\n${warnings.join("\n")}\n\n` : ""}實際送給模型的稿件：\n${compiled.prompt || ""}`;
+  if (freevideoPreview) settings.push(`先生成影片預覽，精修需另行確認。${compiled.freevideo_preview_upscale_factor === 2 ? "兩階段流程優先使用兩倍放大。" : ""} 實際預覽尺寸依引擎的尺寸保護規則調整。`);
+  if (freevideoRefinement) {
+    const size = compiled.freevideo_preview_width && compiled.freevideo_preview_height
+      ? ` · ${compiled.freevideo_preview_width}×${compiled.freevideo_preview_height}` : "";
+    settings.push(`來源預覽：${compiled.freevideo_source_preview_id?.slice(0, 8) || "此工作"}${size}。接續已保存的第一階段結果，沿用稿件、素材與 Seed。`);
+  }
+  return `${settings.join("\n")}\n\n素材對應：\n${materials.length ? materials.join("\n") : freevideoRefinement ? "沿用來源預覽的素材與順序" : "依首尾圖片／文字設定"}\n\n${warnings.length ? `生成提醒：\n${warnings.join("\n")}\n\n` : ""}實際送給模型的稿件：\n${compiled.prompt || ""}`;
 }
 
 function requestGenerationReview(compiled, payload, { title = "生成前確認", receiptRequired = true, canRetry = true, replacementPlan = false } = {}) {
@@ -2175,12 +2217,20 @@ function requestGenerationReview(compiled, payload, { title = "生成前確認",
   if (receiptRequired && !compiled.review_receipt) throw new Error("主機尚未提供稿件確認功能，影片尚未送出。請更新並重新啟動 Studio。");
   const translation = payload?.h3_translation;
   const needsOriginalChoice = translation?.status === "unavailable";
+  const freevideoPreview = compiled.freevideo_preview_first === true;
+  const freevideoRefinement = compiled.freevideo_stage === "refinement";
   $("#generationReviewTitle").textContent = title;
   $("#generationReviewPromptTitle").textContent = replacementPlan ? "長片替換設定稿" : "實際送給模型的稿件";
-  $("#approveGenerationReview").textContent = replacementPlan ? "確認設定並準備分段" : "確認稿件並生成";
+  $("#approveGenerationReview").textContent = replacementPlan ? "確認設定並準備分段"
+    : freevideoPreview ? "確認稿件並生成預覽" : freevideoRefinement ? "確認預覽並接續精修" : "確認稿件並生成";
+  $("#cancelGenerationReview").textContent = freevideoRefinement ? "先不精修" : "返回修改";
+  $("#closeGenerationReview").setAttribute("aria-label", freevideoRefinement ? "先不精修" : "返回修改");
   $("#generationReviewPrompt").textContent = compiled.prompt;
   $("#generationReviewSummary").textContent = generationReviewPromptText({ ...compiled, prompt: "" }, payload).replace(/\n\n實際送給模型的稿件：\n$/, "");
-  $("#generationReviewLanguageStatus").textContent = needsOriginalChoice ? `${translation.reason_code === "timeout" ? "英文整理逾時" : "英文整理未完成"}，目前顯示原文。請選擇重試整理，或明確選擇使用原文；影片尚未送出。` : replacementPlan ? "先確認長片替換設定；每段的真正生成稿會在準備完成後逐段等待確認。這次確認只開始準備分段，不會立即送出影片生成。" : "這是本次實際送給模型的完整稿件。確認前不會建立影片工作。";
+  $("#generationReviewLanguageStatus").textContent = needsOriginalChoice ? `${translation.reason_code === "timeout" ? "英文整理逾時" : "英文整理未完成"}，目前顯示原文。請選擇重試整理，或明確選擇使用原文；影片尚未送出。` : replacementPlan ? "先確認長片替換設定；每段的真正生成稿會在準備完成後逐段等待確認。這次確認只開始準備分段，不會立即送出影片生成。" : freevideoPreview
+    ? "這次只送出第一階段。預覽完成後，可在工作卡播放並決定是否精修。"
+    : freevideoRefinement ? "確認預覽後，從已保存的第一階段結果接續精修。"
+      : "這是本次實際送給模型的完整稿件。確認前不會建立影片工作。";
   $("#generationReviewFallback").classList.toggle("hidden", !needsOriginalChoice);
   $("#retryGenerationReview").classList.toggle("hidden", !needsOriginalChoice || !canRetry);
   $("#approveGenerationReview").disabled = needsOriginalChoice;
@@ -2253,7 +2303,8 @@ async function renderVideo() {
     while (true) {
       showGenerationStage("完整生成稿已準備好，等待你確認；影片尚未送入佇列。");
       const replacementPlan = prepared.compiled.review_kind === "replacement_plan";
-      const choice = await requestGenerationReview(prepared.compiled, prepared.payload, { title: replacementPlan ? "長片替換設定確認" : "生成前確認", replacementPlan });
+      const title = replacementPlan ? "長片替換設定確認" : prepared.compiled.freevideo_preview_first === true ? "生成預覽前確認" : "生成前確認";
+      const choice = await requestGenerationReview(prepared.compiled, prepared.payload, { title, replacementPlan });
       if (choice === "retry") { showGenerationStage("正在重新整理英文敘述；影片尚未送出。"); prepared = await prepareGeneration(original, false); continue; }
       if (choice !== "approve") { showGenerationStage("已返回修改，影片尚未送出。編輯內容與素材均保留。"); return null; }
       break;
@@ -2269,8 +2320,10 @@ async function renderVideo() {
     });
     submittedJob = job;
     generationPreflight = null;
-    showGenerationStage(`工作 ${job.id.slice(0, 8)} 已加入佇列，可在作品列表查看進度。`);
-    toast(`工作 ${job.id.slice(0, 8)} 已加入佇列`);
+    const workLabel = job.freevideo_stage === "preview" ? "預覽" : "工作";
+    if (job.freevideo_stage === "preview") expandedJobIds.add(job.id);
+    showGenerationStage(`${workLabel} ${job.id.slice(0, 8)} 已加入佇列，可在生成工作查看進度。`);
+    toast(`${workLabel} ${job.id.slice(0, 8)} 已加入佇列`);
     await loadJobs(true);
     $(".jobs-section").scrollIntoView({ behavior: "smooth" });
   } catch (error) {
@@ -2280,7 +2333,7 @@ async function renderVideo() {
   } finally {
     setButtonBusy(button, false);
     previewButton.disabled = false;
-    button.querySelector("span").textContent = "開始生成影片";
+    button.querySelector("span").textContent = $("#videoModel")?.value === "freevideo_vdn_h3" && $("#freevideoPreviewFirst")?.checked ? "開始生成預覽" : "開始生成影片";
   }
 }
 
@@ -2326,6 +2379,12 @@ function queueJobPresentation(job, queue = sharedQueueData) {
   if (job.recovery_state === "engine_missing") return { label: job.status === "cancelled" ? "已取消" : "引擎紀錄遺失", detail: "引擎已無此工作，尚未取得完成影片；可套用原設定並重新確認稿件", progress: null, waiting: false };
   if (["monitoring", "unknown"].includes(job.recovery_state)) return { label: active ? "等待恢復確認" : statusLabel(job.status), detail: active ? "正在確認引擎紀錄，未確認仍在生成；不會自動重新送出" : "引擎執行紀錄未確認", progress: null, waiting: active };
   if (job.status === "awaiting_review") return { label: "等待確認稿件", detail: "請檢查本段完整生成稿；確認前不會開始本段生成", progress: percent(job.progress), waiting: true };
+  if (job.status === "completed" && job.freevideo_stage === "preview") {
+    return { label: "預覽完成", detail: job.freevideo_can_refine === true ? "播放預覽，滿意後接續精修" : "第一階段預覽", progress: null, waiting: false };
+  }
+  if (job.status === "completed" && job.freevideo_stage === "refinement") {
+    return { label: "精修完成", detail: "精修成品已就緒", progress: percent(job.progress), waiting: false };
+  }
   if (!active) return { label: statusLabel(job.status), detail: job.current_node || statusLabel(job.status), progress: percent(job.progress), waiting: false };
   const row = queue?.jobs?.[job.id];
   const phase = row?.phase;
@@ -2356,7 +2415,8 @@ function queueJobAttributes(job) {
 }
 
 function queueJobBadgeHtml(job, className = "job-badge") {
-  return `<span class="${className} ${escapeHtml(job.status || "draft")}"${queueJobAttributes(job)} data-queue-badge>${escapeHtml(queueJobPresentation(job).label)}</span>`;
+  const style = job.status === "completed" && job.freevideo_stage === "preview" ? "preview-ready" : job.status || "draft";
+  return `<span class="${className} ${escapeHtml(style)}"${queueJobAttributes(job)} data-queue-badge>${escapeHtml(queueJobPresentation(job).label)}</span>`;
 }
 
 function queueProgressContent(presentation) {
@@ -2624,6 +2684,37 @@ async function resumeReplacementJob(jobId) {
   toast("已接續準備未完成片段；每段完整生成稿均需確認後才生成。"); await loadJobs(true); return result;
 }
 
+async function reviewFreevideoRefinement(jobId) {
+  if (freevideoRefinementRequests.has(jobId)) return null;
+  freevideoRefinementRequests.add(jobId);
+  const path = `/api/jobs/${encodeURIComponent(jobId)}`;
+  try {
+    const job = await api(path);
+    if (job.status !== "completed" || job.freevideo_stage !== "preview" || job.freevideo_can_refine !== true) {
+      throw new Error(job.freevideo_refine_error || "預覽狀態已更新，請查看工作卡上的精修狀態。");
+    }
+    const recipe = await loadJobRecipe(jobId);
+    const choice = await requestGenerationReview({
+      prompt: recipe.compiled_prompt, video_model: job.video_model, freevideo_quality: job.freevideo_quality,
+      freevideo_stage: "refinement", freevideo_source_preview_id: jobId,
+      freevideo_preview_width: job.freevideo_preview_width, freevideo_preview_height: job.freevideo_preview_height,
+      actual_duration: job.duration, width: job.width, height: job.height,
+      mapping: recipe.freevideo_mapping, seed: recipe.freevideo_seed ?? recipe.request?.seed,
+    }, {}, { title: `${job.name || "FreeVideo"} · 接續精修`, receiptRequired: false, canRetry: false });
+    if (choice !== "approve") return null;
+    const result = await api(`${path}/refine`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirmed: true }),
+    });
+    expandedJobIds.add(jobId);
+    expandedJobIds.add(result.id);
+    toast(result.status === "completed" ? "精修成品已就緒。" : `精修工作 ${result.id.slice(0, 8)} 已加入佇列。`);
+    await loadJobs(true);
+    return result;
+  } finally {
+    freevideoRefinementRequests.delete(jobId);
+  }
+}
+
 function originalGenerationRequest(request) {
   const restored = structuredClone(request);
   const fields = request.h3_translation?.source_texts;
@@ -2659,6 +2750,9 @@ async function applyJobRecipe(jobId) {
   if (typeof syncVideoModelStatus === "function") syncVideoModelStatus();
   $("#qualityMode").value = raw.quality_mode || "native";
   if (raw.video_model === "freevideo_vdn_h3" || raw.freevideo_quality) $("#freevideoQuality").value = raw.freevideo_quality || "medium";
+  if (raw.video_model === "freevideo_vdn_h3" && $("#freevideoPreviewFirst")) {
+    $("#freevideoPreviewFirst").checked = raw.freevideo_preview_first === true && recipe.job?.freevideo_stage !== "refinement";
+  }
   $("#videoVae").value = ["auto", "int8", "fp16"].includes(raw.video_vae) ? raw.video_vae : "auto";
   state.customLoras = structuredClone(raw.custom_loras || []);
   renderLoraPanels();
@@ -2814,7 +2908,7 @@ function renderContinuation() {
 function renderContinuationJobs(jobs) {
   const select = $("#continuationJob");
   const selected = state.continuation.sourceJobId || select.value;
-  const completed = jobs.filter(job => job.status === "completed" && job.output);
+  const completed = jobs.filter(job => job.status === "completed" && job.output && job.freevideo_stage !== "preview");
   select.innerHTML = `<option value="">選擇一支已完成影片</option>${completed.map(job => {
     const date = new Date(job.created_at).toLocaleString("zh-TW", { hour12: false });
     const label = job.name ? `${job.name} · ${modeLabels[job.mode] || job.mode}` : (modeLabels[job.mode] || job.mode);
@@ -2933,12 +3027,18 @@ async function loadJobsPage(request, force) {
     $("#jobEmpty").classList.toggle("hidden", jobs.length > 0);
     $("#jobList").innerHTML = jobs.map(job => {
       const active = ["queued", "preparing", "running", "awaiting_review"].includes(job.status);
+      const preview = job.freevideo_stage === "preview";
+      const refinement = job.freevideo_stage === "refinement";
+      const finalVideo = job.status === "completed" && !preview;
+      const previewVideo = job.status === "completed" && preview;
       const date = new Date(job.created_at).toLocaleString("zh-TW", { hour12: false });
-      const fallbackName = `${modeLabels[job.mode] || job.mode} · ${job.width}×${job.height}`;
+      const previewSize = Number.isInteger(job.freevideo_preview_width) && Number.isInteger(job.freevideo_preview_height)
+        ? `${job.freevideo_preview_width}×${job.freevideo_preview_height}` : "";
+      const fallbackName = `${modeLabels[job.mode] || job.mode} · ${previewSize || `${job.width}×${job.height}`}`;
       const modelLabel = ({ h3: "MiniMax H3", fasth3_omni_nvfp4: "FastH3-Omni NVFP4", pika_h3_flex: "Pika H3 Flex", h3_ref_patch: "H3 FL2VA + Ref Patch", freevideo_vdn_h3: "FreeVideo／VDN-H3" })[job.video_model || "h3"] || "未知影片模型";
       const title = job.name || fallbackName;
       const executionLabel = jobExecutionLabel(job);
-      const batchLabel = job.batch_type === "replace_long" ? ` · 完整長片 ${job.segments?.length || 0} 段` : "";
+      const batchLabel = job.batch_type === "replace_long" ? ` · 完整長片 ${job.segments?.length || 0} 段` : preview ? " · 第一階段預覽" : refinement ? " · 接續精修" : "";
       const hasRetime = Boolean(job.retimed && job.original_local_output);
       const frameSequence = job.frame_sequence && job.frame_sequence.filename ? job.frame_sequence : null;
       const durationLabel = hasRetime
@@ -2946,6 +3046,13 @@ async function loadJobsPage(request, force) {
         : `影片 ${Number(job.duration).toFixed(2)} 秒`;
       const subtitle = job.name ? `${modelLabel} · ${fallbackName}${batchLabel} · ${date} · ${durationLabel} · ${executionLabel} · ${job.id.slice(0, 8)}` : `${modelLabel} · ${date}${batchLabel} · ${durationLabel} · ${executionLabel} · ${job.id.slice(0, 8)}`;
       const open = active || expandedJobIds.has(job.id);
+      const linkedId = previewVideo ? job.freevideo_refinement_job_id : refinement ? job.freevideo_source_preview_id : null;
+      const linkedLabel = previewVideo ? "查看精修工作" : "查看來源預覽";
+      const recomputed = refinement && job.freevideo_first_pass_reused === false;
+      const previewNote = previewVideo ? job.freevideo_refine_error || (job.freevideo_can_refine === true
+        ? "播放預覽確認動作與構圖。滿意後可接續精修。"
+        : job.freevideo_refinement_status === "completed" ? "精修成品已就緒。"
+          : linkedId ? "可查看接續精修工作。" : "這份預覽目前無法接續精修。") : "";
       return `
         <details class="job-card ${job.favorite ? "favorite" : ""}" data-job-id="${job.id}" ${open ? "open" : ""}>
           <summary class="job-summary">
@@ -2954,15 +3061,17 @@ async function loadJobsPage(request, force) {
             <span class="job-chevron">⌄</span>
           </summary>
           <div class="job-detail">
-            <div class="job-detail-copy"><small>完整工作編號：${escapeHtml(job.id)}</small><small>工作時間：${escapeHtml(executionLabel)}</small>${hasRetime ? `<small>節奏處理：原始 ${Number(job.original_duration).toFixed(2)} 秒，已調整為 ${Number(job.duration).toFixed(2)} 秒</small>` : ""}${frameSequence ? `<small>連續圖：${Number(frameSequence.frame_count)} 張 PNG · ${Number(frameSequence.width)}×${Number(frameSequence.height)} · ${Number(frameSequence.fps).toFixed(2)} FPS</small>` : ""}${job.output?.filename ? `<small>輸出檔名：${escapeHtml(job.output.filename)}</small>` : ""}</div>
+            <div class="job-detail-copy"><small>完整工作編號：${escapeHtml(job.id)}</small><small>工作時間：${escapeHtml(executionLabel)}</small>${recomputed ? "<small>引擎重新採樣第一階段。請對照來源預覽確認畫面。</small>" : ""}${hasRetime ? `<small>節奏處理：原始 ${Number(job.original_duration).toFixed(2)} 秒，已調整為 ${Number(job.duration).toFixed(2)} 秒</small>` : ""}${frameSequence ? `<small>連續圖：${Number(frameSequence.frame_count)} 張 PNG · ${Number(frameSequence.width)}×${Number(frameSequence.height)} · ${Number(frameSequence.fps).toFixed(2)} FPS</small>` : ""}${job.output?.filename ? `<small>輸出檔名：${escapeHtml(job.output.filename)}</small>` : ""}</div>
             <div class="job-actions">
+              ${previewVideo && job.freevideo_can_refine === true ? `<button class="button primary" data-job-refine="${escapeHtml(job.id)}" type="button" ${freevideoRefinementRequests.has(job.id) ? "disabled" : ""}>${linkedId ? "重試接續精修" : "接續精修"}</button>` : ""}
+              ${linkedId ? `<button class="button secondary" data-job-linked-video="${escapeHtml(linkedId)}" type="button">${linkedLabel}</button>` : ""}
               ${job.batch_type === "replace_long" && job.status === "awaiting_review" ? `<button class="button primary" data-job-review="${job.id}" type="button">檢查本段生成稿</button>` : ""}
               <button class="button ghost" data-job-show-prompt="${job.id}" type="button">查看生成提示詞</button>
               ${job.face_repair ? "" : `<button class="button secondary" data-job-apply="${job.id}" type="button">快速套用</button>`}
               ${job.status === "completed" && job.video_model !== "freevideo_vdn_h3" ? `<button class="button secondary" data-face-repair="${job.id}" type="button">臉部修復</button>` : ""}
-              ${job.status === "completed" ? `<a class="button secondary" href="/editor?job=${encodeURIComponent(job.id)}" target="_blank" rel="noopener">✂ 剪輯影片</a>` : ""}
+              ${finalVideo ? `<a class="button secondary" href="/editor?job=${encodeURIComponent(job.id)}" target="_blank" rel="noopener">✂ 剪輯影片</a>` : ""}
               <button class="button ghost" data-job-rename="${job.id}" data-job-name="${escapeHtml(job.name || "")}" type="button">重新命名</button>
-              ${job.status === "completed" ? `<a class="button secondary" href="/api/jobs/${job.id}/video?download=1" download>${hasRetime ? "下載節奏版" : "下載"}</a>${hasRetime ? `<a class="button ghost" href="/api/jobs/${job.id}/video?original=1&download=1" download>下載原始版</a>` : ""}` : ""}
+              ${previewVideo || finalVideo ? `<a class="button secondary" href="/api/jobs/${job.id}/video?download=1" download>${previewVideo ? "下載預覽" : hasRetime ? "下載節奏版" : "下載"}</a>${hasRetime ? `<a class="button ghost" href="/api/jobs/${job.id}/video?original=1&download=1" download>下載原始版</a>` : ""}` : ""}
               ${frameSequence ? `<a class="button secondary" href="/api/jobs/${job.id}/frames" download>下載連續圖 ZIP</a>` : ""}
               ${active ? `<button class="button ghost" data-job-cancel="${job.id}" type="button">取消</button>` : ""}
               ${job.batch_type === "replace_long" && ["failed", "cancelled", "interrupted"].includes(job.status) ? `<button class="button secondary" data-job-resume="${job.id}" type="button">從未完成片段接續</button>` : ""}
@@ -2975,7 +3084,8 @@ async function loadJobsPage(request, force) {
             ${job.merge_error ? `<div class="job-error">${escapeHtml(job.merge_error)}</div>` : ""}
             ${job.retime_error ? `<div class="job-error">${escapeHtml(job.retime_error)}</div>` : ""}
             ${job.frame_export_error ? `<div class="job-error">${escapeHtml(job.frame_export_error)}</div>` : ""}
-            ${job.status === "completed" ? `${hasRetime ? '<div class="job-video-label">節奏預覽版</div>' : ""}<video class="job-video" controls preload="none" data-src="/api/jobs/${job.id}/video"></video>` : ""}
+            ${previewVideo ? `<div class="job-preview-note"><strong>第一階段預覽${previewSize ? ` · ${previewSize}` : ""}</strong><small>${escapeHtml(previewNote)} 精修目標 ${escapeHtml(job.width)}×${escapeHtml(job.height)}。</small></div>` : ""}
+            ${previewVideo || finalVideo ? `${hasRetime ? '<div class="job-video-label">節奏預覽版</div>' : ""}<video class="job-video" controls preload="none" data-src="/api/jobs/${job.id}/video" aria-label="${previewVideo ? "第一階段影片預覽" : refinement ? "精修成品" : "生成影片"}"></video>` : ""}
           </div>
         </details>
       `;
@@ -4607,6 +4717,7 @@ function bindEvents() {
     if (event.target.checked) $("#retimeDuration").focus();
   });
   $("#exportFrames").addEventListener("change", updateSummary);
+  $("#freevideoPreviewFirst").addEventListener("change", updateSummary);
   $("#memoryOptimization").addEventListener("change", updateSummary);
   $("#duration").addEventListener("change", refreshPromptTemplateIfUntouched);
   $("#qualityMode").addEventListener("change", changeQualityMode);
@@ -5295,8 +5406,26 @@ function bindEvents() {
     const cancelButton = event.target.closest("[data-job-cancel]");
     const resumeButton = event.target.closest("[data-job-resume]");
     const reviewButton = event.target.closest("[data-job-review]");
+    const refineButton = event.target.closest("[data-job-refine]");
+    const linkedVideoButton = event.target.closest("[data-job-linked-video]");
     const renameButton = event.target.closest("[data-job-rename]");
     const deleteButton = event.target.closest("[data-job-delete]");
+    if (refineButton) {
+      if (refineButton.disabled) return;
+      setButtonBusy(refineButton, true);
+      try { await reviewFreevideoRefinement(refineButton.dataset.jobRefine); }
+      catch (error) { toast(error.message, true); await loadJobs(true); }
+      finally {
+        const currentButton = $$('[data-job-refine]').find(button => button.dataset.jobRefine === refineButton.dataset.jobRefine);
+        if (currentButton) setButtonBusy(currentButton, false);
+      }
+      return;
+    }
+    if (linkedVideoButton) {
+      try { await revealQueueJob("video", linkedVideoButton.dataset.jobLinkedVideo); }
+      catch (error) { toast(error.message, true); }
+      return;
+    }
     if (reviewButton) {
       reviewButton.disabled = true;
       try { await reviewReplacementJobPrompt(reviewButton.dataset.jobReview); }

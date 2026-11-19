@@ -7,17 +7,22 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import ipaddress
 import json
 import os
 from pathlib import Path
 import platform
+import socket
 import subprocess
 import sys
+import tempfile
 import time
+from urllib.parse import urlsplit
 import urllib.request
 
-from freevideo_runtime import read_manifest, file_sha256, freevideo_runtime_status
+from freevideo_runtime import read_manifest, file_sha256, freevideo_runtime_status, verify_source_files
 from settings import SettingsStore
+from studio_startup import _try_lock
 
 
 def run(command, *, cwd=None, env=None):
@@ -56,13 +61,12 @@ def ensure_source(engine: Path, manifest: dict, *, source_dir: Path | None = Non
             if git_output(source_dir, "rev-parse", "HEAD") != manifest["source_revision"]:
                 raise RuntimeError("Offline FreeVideo source does not match the pinned revision.")
             source = str(source_dir)
-        run(["git", "clone", "--no-checkout", source, node])
+        command = ["git", "clone", "--no-checkout"]
+        if source_dir is None and manifest.get("source_tag"):
+            command += ["--depth", "1", "--branch", manifest["source_tag"]]
+        run([*command, source, node])
         run(["git", "-C", node, "checkout", "--detach", manifest["source_revision"]])
-    # These pin all model file hashes and transitive runtime/source versions.
-    for name, checksum in manifest["source_files"].items():
-        path = node / name
-        if not path.resolve().is_relative_to(node.resolve()) or file_sha256(path) != checksum:
-            raise RuntimeError("Pinned FreeVideo dependency metadata changed; source was preserved.")
+    verify_source_files(node, manifest, manifest)
     return node
 
 
@@ -76,6 +80,116 @@ def bind_installation(node: Path, root: Path):
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps({"installation": str(root)}, ensure_ascii=False, indent=2), encoding="utf-8")
     temporary.replace(path)
+
+
+def require_engine_stopped(engine_url: str):
+    address = urlsplit(engine_url)
+    port = address.port or (443 if address.scheme == "https" else 80)
+    host = address.hostname
+    if host == "localhost":
+        loopback = ["127.0.0.1", "::1"] if socket.has_ipv6 else ["127.0.0.1"]
+    else:
+        try:
+            local_ip = ipaddress.ip_address(host)
+            loopback = [str(local_ip)] if local_ip.is_loopback else []
+        except ValueError:
+            loopback = []
+    # Windows can time out when dialing a stopped loopback listener. An
+    # exclusive bind checks the actual port without relying on that response.
+    if loopback and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        try:
+            for interface in loopback:
+                family = socket.AF_INET6 if ":" in interface else socket.AF_INET
+                with socket.socket(family, socket.SOCK_STREAM) as probe:
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                    probe.bind((interface, port))
+        except OSError as error:
+            raise RuntimeError("ComfyUI's local port is still occupied. Finish jobs and close Studio and ComfyUI before upgrading.") from error
+        return
+    try:
+        connection = socket.create_connection((host, port), timeout=2)
+    except ConnectionRefusedError:
+        return
+    except OSError as error:
+        raise RuntimeError("Could not confirm ComfyUI has stopped. Check the Studio engine connection.") from error
+    with connection:
+        raise RuntimeError("ComfyUI is still running. Finish jobs and close Studio and ComfyUI before upgrading.")
+
+
+def upgrade(engine: Path, root: Path, *, source_dir=None,
+            engine_url="http://127.0.0.1:8188") -> dict:
+    """Replace an identified older node after verifying a complete staged checkout.
+
+    Both releases pin the same runtime and video packs. The worker imports code
+    from the active node via PYTHONPATH, so the private environment can stay in
+    place. This mode never stops the running engine or bootstraps packages.
+    """
+    if platform.system() != "Windows":
+        raise RuntimeError("This validated upgrade currently supports the local Windows NVIDIA GPU host.")
+    engine, root = validate_layout(engine, root)
+    manifest = read_manifest()
+    node = engine / "custom_nodes" / manifest["node_directory"]
+    upgrades = engine / ".h3studio-freevideo-upgrades"
+    if not node.resolve().is_relative_to(engine) or not upgrades.resolve().is_relative_to(engine):
+        raise RuntimeError("The FreeVideo node and its backup must be inside this ComfyUI installation.")
+    require_engine_stopped(engine_url)
+    lock = _try_lock(upgrades / "upgrade.lock")
+    if lock is None:
+        raise RuntimeError("A FreeVideo upgrade is already running.")
+    try:
+        return upgrade_locked(engine, root, node, upgrades, manifest, source_dir, engine_url)
+    finally:
+        lock.close()
+
+
+def upgrade_locked(engine, root, node, upgrades, manifest, source_dir, engine_url):
+    old = freevideo_runtime_status(engine)
+    if not old["ready"] or old.get("root") != str(root):
+        raise RuntimeError("The existing FreeVideo runtime is not verified for this engine and runtime folder.")
+    if old["source_revision"] == manifest["source_revision"]:
+        ensure_source(engine, manifest)
+        return old
+    prior = manifest["previous_release"]["source_revision"]
+    if (old["source_revision"] != prior or not (node / ".git").is_dir()
+            or git_output(node, "rev-parse", "HEAD") != prior
+            or git_output(node, "status", "--porcelain", "--untracked-files=no")):
+        raise RuntimeError("The existing FreeVideo checkout differs from the supported prior release.")
+
+    receipt_path = root / "h3studio-install.json"
+    previous_receipt = receipt_path.read_bytes()
+    receipt = json.loads(previous_receipt)
+    if (receipt.get("model_revision") != manifest["model_revision"]
+            or receipt.get("prepared_revision") != manifest["prepared_revision"]):
+        raise RuntimeError("The runtime and video packs are not the pinned versions for this upgrade.")
+
+    directory = Path(tempfile.mkdtemp(prefix="upgrade-", dir=upgrades))
+    staged = ensure_source(directory, manifest, source_dir=source_dir)
+    bind_installation(staged, root)
+    backup_node = directory / "previous-node"
+    backup_receipt = directory / "previous-install.json"
+    backup_receipt.write_bytes(previous_receipt)
+    receipt.update(source_revision=manifest["source_revision"], release=manifest["release"],
+                   upgraded_from=prior, upgraded_at=datetime.now(timezone.utc).isoformat())
+
+    # Recheck immediately before replacing anything after network or disk work.
+    require_engine_stopped(engine_url)
+    receipt_temp = root / "h3studio-upgrade-receipt.tmp"
+    receipt_temp.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    node.rename(backup_node)
+    try:
+        staged.rename(node)
+        receipt_temp.replace(receipt_path)
+        status = freevideo_runtime_status(engine)
+        if not status["ready"] or not status["preview_compatible"]:
+            raise RuntimeError("FreeVideo did not pass verification after the upgrade.")
+    except BaseException:
+        if node.exists():
+            node.rename(directory / "unverified-node")
+        backup_node.rename(node)
+        receipt_temp.write_bytes(previous_receipt)
+        receipt_temp.replace(receipt_path)
+        raise
+    return {**receipt, **status, "upgrade_backup": str(directory)}
 
 
 def verified_download(url, target: Path, size: int, checksum: str, *, opener=urllib.request.urlopen):
@@ -176,6 +290,7 @@ def install(engine: Path, root: Path, *, source_dir=None, plan=False, probe_gate
     if file_sha256(cache_manifest) != manifest["prepared_manifest_sha256"]:
         raise RuntimeError("The prepared VDN model does not match the pinned pack.")
     receipt = {"status": "verified", "installed_at": datetime.now(timezone.utc).isoformat(),
+               "release": manifest["release"],
                "source_revision": manifest["source_revision"], "model_revision": manifest["model_revision"],
                "prepared_revision": manifest["prepared_revision"],
                "prepared_manifest_sha256": manifest["prepared_manifest_sha256"],
@@ -195,19 +310,24 @@ def main(argv=None):
     parser.add_argument("--engine-dir", type=Path)
     parser.add_argument("--runtime-dir", type=Path)
     parser.add_argument("--source-dir", type=Path, help="Reuse the exact pinned upstream Git checkout.")
-    parser.add_argument("--plan", action="store_true", help="Only prepare the source and print the official install preflight.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--plan", action="store_true", help="Only prepare the source and print the official install preflight.")
+    mode.add_argument("--upgrade", action="store_true", help="Upgrade the verified previous release with the engine stopped.")
     parser.add_argument("--probe-gate", type=Path, help="Wait for this coordination file before the final GPU kernel probes.")
     args = parser.parse_args(argv)
     app = Path(__file__).resolve().parent
+    settings = SettingsStore(app / "config.json", app)
     if args.engine_dir is None:
-        settings = SettingsStore(app / "config.json", app)
         if settings.load_error or settings.current.mode != "local":
             raise RuntimeError("Run setup_freevideo.bat on the local GPU host.")
         engine = Path(settings.current.comfy_dir)
     else:
         engine = args.engine_dir
-    result = install(engine, args.runtime_dir or app / "data/freevideo_runtime", source_dir=args.source_dir,
-                     plan=args.plan, probe_gate=args.probe_gate)
+    root = args.runtime_dir or app / "data/freevideo_runtime"
+    if args.upgrade:
+        result = upgrade(engine, root, source_dir=args.source_dir, engine_url=settings.current.local_base_url)
+    else:
+        result = install(engine, root, source_dir=args.source_dir, plan=args.plan, probe_gate=args.probe_gate)
     print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
     if not args.plan:
         print("FreeVideo runtime verified. Restart ComfyUI and Studio when the generation queue is empty.", flush=True)
@@ -220,5 +340,6 @@ if __name__ == "__main__":
     except Exception as error:
         # Upstream keeps detailed local setup logs. Avoid signed download URLs
         # or credentials from an unexpected downloader exception in UI output.
-        print(f"[ERROR] FreeVideo installation did not finish ({type(error).__name__}). Existing files and partial downloads were preserved.", flush=True)
+        detail = str(error) if type(error) is RuntimeError else type(error).__name__
+        print(f"[ERROR] FreeVideo installation did not finish ({detail}). Check retained installation files and setup logs.", flush=True)
         raise SystemExit(1) from None

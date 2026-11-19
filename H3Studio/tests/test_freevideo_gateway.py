@@ -21,6 +21,9 @@ class FreeVideoGatewayTests(unittest.IsolatedAsyncioTestCase):
                             "downloads": {"credentials": "also-private"}}
         self.setup_behavior = "normal"
         self.websocket_events = []
+        self.preview_api = False
+        self.histories = {}
+        self.view_calls = []
 
         async def setup(request):
             self.setup_calls.append(dict(request.query))
@@ -39,6 +42,19 @@ class FreeVideoGatewayTests(unittest.IsolatedAsyncioTestCase):
         async def prompt(request):
             self.forwarded.append(await request.json())
             return web.json_response({"prompt_id": f"prompt-{len(self.forwarded)}"})
+
+        async def preview_api(request):
+            if not self.preview_api:
+                raise web.HTTPNotFound()
+            return web.json_response({"video": True, "launcher": False, "private_path": "do-not-leak"})
+
+        async def history(request):
+            prompt_id = request.match_info["prompt_id"]
+            return web.json_response({prompt_id: self.histories[prompt_id]} if prompt_id in self.histories else {})
+
+        async def view(request):
+            self.view_calls.append(dict(request.query))
+            return web.Response(body=b"owned-video", content_type="video/mp4")
 
         async def object_info(request):
             from tests.test_freevideo_video import freevideo_schemas
@@ -59,8 +75,11 @@ class FreeVideoGatewayTests(unittest.IsolatedAsyncioTestCase):
 
         upstream = web.Application()
         upstream.router.add_get("/freevideo/setup", setup)
+        upstream.router.add_get("/freevideo/launcher/models", preview_api)
         upstream.router.add_get("/private", private)
         upstream.router.add_post("/prompt", prompt)
+        upstream.router.add_get("/history/{prompt_id}", history)
+        upstream.router.add_get("/view", view)
         upstream.router.add_get("/object_info/{node}", object_info)
         upstream.router.add_get("/system_stats", stats)
         upstream.router.add_get("/ws", socket)
@@ -96,9 +115,23 @@ class FreeVideoGatewayTests(unittest.IsolatedAsyncioTestCase):
                 "2": {"class_type": "FreeVideoGenerate", "inputs": {"text": "Reviewed prompt", "media": ["1", 0], **generate}},
                 "3": {"class_type": "SaveVideo", "inputs": {"video": ["2", 0], "filename_prefix": "H3Studio/比較影片"}}}
 
-    async def submit(self, workflow, token=None):
+    async def submit(self, workflow, token=None, **submission):
         return await self.session.post(f"{self.gateway_url}/prompt", headers=self.headers(token),
-                                       json={"prompt": workflow, "client_id": "test"})
+                                       json={"prompt": workflow, "client_id": "test", **submission})
+
+    def preview_history(self, prompt_id, *, owner=None):
+        folder = "FreeVideo/2026-11-19/" + "f" * 32
+        output = {"filename": "video.mp4", "subfolder": folder, "type": "output"}
+        self.gateway.store.set_prompt_owner(prompt_id, owner or self.alice["id"])
+        self.histories[prompt_id] = {
+            "prompt": [1, prompt_id, self.workflow(preview=True, two_pass=True)],
+            "status": {"status_str": "success", "completed": True},
+            "outputs": {"2": {"images": [{**output, "metadata": {"kind": "video", "width": 576,
+                           "height": 320, "frame_count": 124}}], "freevideo_summary": [
+                {"preview": True, "upscaled_preview": False, "video": f"{folder}/video.mp4"},
+            ]}},
+        }
+        return output
 
     async def test_readiness_authenticates_before_contacting_private_setup(self):
         async with self.session.get(f"{self.gateway_url}/freevideo/setup") as response:
@@ -188,6 +221,52 @@ class FreeVideoGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.forwarded)
         async with await self.submit(self.workflow(refine_from="", continue_from=None)) as response:
             self.assertEqual(response.status, 200)
+
+    async def test_new_gateway_advertises_preview_when_loaded_engine_supports_it(self):
+        self.preview_api = True
+        async with self.session.get(f"{self.gateway_url}/freevideo/setup", headers=self.headers()) as response:
+            self.assertEqual(await response.json(), {"ready": True, "preview_supported": True})
+
+    async def test_only_the_owned_native_preview_can_be_viewed_or_refined(self):
+        prompt_id = "a" * 32
+        output = self.preview_history(prompt_id)
+        refine_path = output["subfolder"] + "/video.mp4"
+        refine = self.workflow(preview=False, two_pass=True, refine_from=refine_path)
+        metadata = {"h3studio_freevideo_preview_prompt_id": prompt_id}
+        async with await self.submit(refine, self.bob_token, **metadata) as response:
+            self.assertEqual(response.status, 400)
+        async with await self.submit(self.workflow(preview=False, two_pass=True, refine_from=refine_path.replace("f" * 32, "b" * 32)), **metadata) as response:
+            self.assertEqual(response.status, 400)
+        self.assertFalse(self.forwarded)
+        view = f"{self.gateway_url}/view"
+        async with self.session.get(view, params=output, headers=self.headers()) as response:
+            self.assertEqual(response.status, 404)
+        async with self.session.get(view, params=output,
+                                    headers={**self.headers(self.bob_token), "X-H3-Prompt-ID": prompt_id}) as response:
+            self.assertEqual(response.status, 404)
+        async with self.session.get(view, params=output,
+                                    headers={**self.headers(), "X-H3-Prompt-ID": prompt_id}) as response:
+            self.assertEqual(await response.read(), b"owned-video")
+        self.assertEqual(self.view_calls, [output])
+        # The gateway can authorize the same owned preview after an engine restart.
+        self.histories.clear()
+        self.gateway.store.state = self.gateway.store._load_state()
+        async with await self.submit(refine, **metadata) as response:
+            self.assertEqual(response.status, 200)
+        submission = self.forwarded[-1]
+        self.assertNotIn("h3studio_freevideo_preview_prompt_id", submission)
+        self.assertEqual(submission["prompt"]["2"]["inputs"]["refine_from"], refine_path)
+
+    async def test_native_output_provenance_rejects_mismatched_history(self):
+        prompt_id = "c" * 32
+        output = self.preview_history(prompt_id)
+        record = self.histories[prompt_id]
+        node = record["outputs"]["2"]
+        node["freevideo_summary"][0]["video"] = output["subfolder"].replace("f" * 32, "c" * 32) + "/video.mp4"
+        async with self.session.get(f"{self.gateway_url}/view", params=output,
+                                    headers={**self.headers(), "X-H3-Prompt-ID": prompt_id}) as response:
+            self.assertEqual(response.status, 404)
+        self.assertFalse(self.view_calls)
 
     async def test_broadcast_freevideo_progress_is_filtered_to_authenticated_prompt_owner(self):
         self.gateway.store.set_prompt_owner("mine", self.alice["id"])
