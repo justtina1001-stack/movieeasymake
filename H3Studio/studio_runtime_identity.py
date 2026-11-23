@@ -4,6 +4,23 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import re
+
+
+def studio_data_directory(root: Path) -> Path:
+    """Resolve the locally selected data profile used for jobs and startup ownership."""
+    default = Path(root).resolve() / "data"
+    try:
+        profile = (default / ".active-workspace").read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return default
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", profile):
+        raise RuntimeError("Studio 的工作資料選擇格式錯誤。")
+    profiles = (default / "workspaces").resolve()
+    selected = (profiles / profile).resolve()
+    if profiles.parent != default.resolve() or selected.parent != profiles or not selected.is_dir():
+        raise RuntimeError("Studio 選擇的工作資料目錄不存在或無法使用。")
+    return selected
 
 
 def studio_source_fingerprint(root: Path) -> str:
@@ -27,14 +44,18 @@ def studio_source_fingerprint(root: Path) -> str:
     return fingerprint.hexdigest()
 
 
-def studio_workspace_fingerprint(root: Path) -> str:
-    """Identify the resolved workspace, matching Studio's absolute APP_DIR."""
+def studio_workspace_fingerprint(root: Path, data_dir: Path | None = None) -> str:
+    """Identify the code and the data directory a Studio process can write."""
     root = Path(root).resolve()
-    return hashlib.sha256(os.path.normcase(str(root)).encode("utf-8")).hexdigest()
+    data_dir = (Path(data_dir) if data_dir is not None else studio_data_directory(root)).resolve()
+    identity = os.path.normcase(str(root))
+    if data_dir != (root / "data").resolve():
+        identity += "\0" + os.path.normcase(str(data_dir))
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
-def current_studio_identity(root: Path) -> dict[str, str]:
+def current_studio_identity(root: Path, data_dir: Path | None = None) -> dict[str, str]:
     """Recompute the expected identity from the files currently on disk."""
     root = Path(root).resolve()
     return {"studio": "minimax-h3-studio", "source_fingerprint": studio_source_fingerprint(root),
-            "workspace_fingerprint": studio_workspace_fingerprint(root)}
+            "workspace_fingerprint": studio_workspace_fingerprint(root, data_dir)}

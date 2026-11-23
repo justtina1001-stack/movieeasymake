@@ -13,6 +13,8 @@ import threading
 import time
 import uuid
 
+from studio_runtime_identity import studio_data_directory
+
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
@@ -22,7 +24,14 @@ def atomic_json(path, value):
     temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
     try:
         temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-        temporary.replace(path)
+        for attempt in range(5):
+            try:
+                temporary.replace(path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(.025)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -56,6 +65,7 @@ class LauncherPolicy:
     probe_timeout: float = .75
     handover_timeout: float = 2.0
     stable_seconds: float = 30.0
+    unresponsive_seconds: float = 45.0
     max_restarts: int = 2
     stop_grace_seconds: float = 10.0
     drain_timeout: float = 1.0
@@ -71,6 +81,7 @@ class StudioLauncher:
             raise ValueError("At most two automatic Studio restarts are allowed.")
         if any(value <= 0 for value in (self.policy.poll_interval, self.policy.probe_timeout,
                                        self.policy.handover_timeout, self.policy.stable_seconds,
+                                       self.policy.unresponsive_seconds,
                                        self.policy.stop_grace_seconds, self.policy.drain_timeout)):
             raise ValueError("Supervisor intervals must be positive.")
         self.python = str(python_executable or sys.executable)
@@ -86,7 +97,7 @@ class StudioLauncher:
         self.stop_signal = None
         self.child = None
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-        self.log_dir = self.root / "data" / "logs" / "studio" / f"{stamp}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self.log_dir = studio_data_directory(self.root) / "logs" / "studio" / f"{stamp}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self.receipt = {"schema_version": 1, "launcher_pid": os.getpid(), "started_at": utc_now(),
                         "finished_at": None, "status": "starting", "wrapper_exit_code": None,
                         "restart_count": 0, "max_restarts": self.policy.max_restarts, "attempts": []}
@@ -149,6 +160,28 @@ class StudioLauncher:
                     ("studio", "source_fingerprint", "workspace_fingerprint", "started_at", "supervised_recovery")
                     if key in identity}}
 
+    def _probe_known_service(self, attempt):
+        # After a successful startup, probe the observed runtime directly. An
+        # edit on disk must not turn a healthy old process into a false outage.
+        from studio_startup import _read_local_http
+
+        expected = attempt.get("ready_identity")
+        if not expected or not all(key in expected for key in ("studio", "source_fingerprint", "workspace_fingerprint")):
+            return None
+        port, pid = attempt["ready_port"], attempt["ready_server_pid"]
+        body = _read_local_http(port, "/api/studio/version", self.policy.probe_timeout,
+                                max_bytes=8193, accept="application/json")
+        if body is None or len(body) > 8192:
+            return None
+        try:
+            identity = json.loads(body)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return None
+        if (not isinstance(identity, dict) or type(identity.get("pid")) is not int or identity["pid"] != pid
+                or any(identity.get(key) != value for key, value in expected.items())):
+            return None
+        return {"port": port, "pid": pid, "identity": identity}
+
     def _start_attempt(self, attempt):
         handles = []
         try:
@@ -182,8 +215,8 @@ class StudioLauncher:
 
     def _stop_child(self):
         child = self.child
-        if child is None:
-            return
+        if child is None or child.poll() is not None:
+            return True
         # Only this launcher's new child group receives the signal. ComfyUI
         # starts in its own group and is never signalled, terminated or queried.
         try:
@@ -193,30 +226,37 @@ class StudioLauncher:
                 os.killpg(child.pid, signal.SIGINT)
         except (ProcessLookupError, OSError):
             pass
-        try:
-            child.wait(timeout=self.policy.stop_grace_seconds)
-        except subprocess.TimeoutExpired:
-            # Do not use tree termination: descendants can include an
-            # independent generation engine. This fallback owns only Popen.
-            child.terminate()
+        # Do not use tree termination: descendants can include an
+        # independent generation engine. These fallbacks own only Popen.
+        for action in (None, child.terminate, child.kill):
+            if action is not None:
+                try:
+                    action()
+                except OSError:
+                    pass
             try:
                 child.wait(timeout=self.policy.stop_grace_seconds)
+                return True
             except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait(timeout=self.policy.stop_grace_seconds)
+                continue
+        return child.poll() is not None
 
     def _observe_attempt(self, attempt):
-        streak_start, maximum_stable = None, 0.0
+        streak_start, maximum_stable, first_missing = None, 0.0, None
         while True:
             if self.stop_event.is_set():
-                self._stop_child()
+                if not self._stop_child():
+                    attempt["stop_blocked"] = True
                 return self.child.poll()
             code = self.child.poll()
             if code is not None:
                 return code
-            match = self._matching(self.policy.probe_timeout)
+            match = self._probe_known_service(attempt) if attempt["stable_ready"] else None
+            if match is None:
+                match = self._matching(self.policy.probe_timeout)
             now = time.monotonic()
             if match:
+                first_missing = None
                 changed = attempt.get("ready_server_pid") != match["pid"] or attempt.get("ready_port") != match["port"]
                 if streak_start is None or changed:
                     streak_start = now
@@ -225,13 +265,27 @@ class StudioLauncher:
                 attempt.update(self._ready_fields(match), first_ready_at=attempt.get("first_ready_at") or utc_now(),
                                last_ready_at=utc_now(), ready_stable_seconds=round(maximum_stable, 3),
                                stable_ready=maximum_stable >= self.policy.stable_seconds)
-                if changed or attempt["stable_ready"] != was_stable:
+                recovered = self.receipt["status"] == "unresponsive"
+                if recovered:
+                    attempt["last_outage"]["responding_again_at"] = utc_now()
+                    self._say("Studio 已恢復回應。")
+                if changed or attempt["stable_ready"] != was_stable or recovered:
                     self.receipt["status"] = "ready"
                     self._save()
             else:
-                # A transient timeout never kills a live service. It only
-                # breaks the continuous-health interval used for recovery.
                 streak_start = None
+                if attempt["stable_ready"]:
+                    if first_missing is None:
+                        first_missing = (now, utc_now())
+                    if now - first_missing[0] >= self.policy.unresponsive_seconds and self.receipt["status"] != "unresponsive":
+                        attempt["outage_count"] = attempt.get("outage_count", 0) + 1
+                        attempt["last_outage"] = {"first_missed_probe_at": first_missing[1], "detected_at": utc_now(),
+                                                  "responding_again_at": None}
+                        self.receipt["status"] = "unresponsive"
+                        self._save()
+                        # HTTP failure alone cannot prove a dead process or an
+                        # idle pipeline. Keep watching the existing service.
+                        self._say(f"[WARNING] Studio 持續無法回應，啟動器仍在監看原程序。診斷紀錄 {self.log_dir}")
             self.stop_event.wait(self.policy.poll_interval)
 
     def _wait_for_successor(self):
@@ -253,6 +307,10 @@ class StudioLauncher:
         return code
 
     def _after_exit(self, attempt, code):
+        if attempt.get("stop_blocked"):
+            attempt["decision"] = "stop_timeout"
+            self._say(f"[ERROR] Studio 程序逾時未結束，工作區可能仍被占用。診斷紀錄 {self.log_dir}")
+            return self._finish("stop_blocked", 1)
         if self.stop_event.is_set() or is_control_exit(code):
             attempt["decision"] = "intentional_stop" if self.stop_event.is_set() else "control_exit"
             return self._finish("stopped", 0)
@@ -262,7 +320,6 @@ class StudioLauncher:
         self._save()
         match = self._wait_for_successor()
         if self.stop_event.is_set():
-            self._stop_child()
             attempt["decision"] = "intentional_stop"
             return self._finish("stopped", 0)
         if match:
@@ -317,7 +374,8 @@ class StudioLauncher:
                 except KeyboardInterrupt:
                     self.stop_event.set()
                     self.stop_signal = "KeyboardInterrupt"
-                    self._stop_child()
+                    if not self._stop_child():
+                        attempt["stop_blocked"] = True
                     code = self.child.poll()
                 attempt.update(finished_at=utc_now(), original_exit_code=code,
                                elapsed_seconds=round(time.monotonic() - started, 3))

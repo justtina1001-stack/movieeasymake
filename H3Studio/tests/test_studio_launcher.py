@@ -7,10 +7,12 @@ from pathlib import Path
 import shutil
 import signal
 import socket
+import subprocess
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import Mock, patch
 
 from studio_launcher import LauncherPolicy, StudioLauncher, is_control_exit
 from studio_runtime_identity import current_studio_identity
@@ -40,6 +42,8 @@ if config.get("ready"):
         def do_GET(self):
             if self.path != "/api/studio/version":
                 self.send_error(404); return
+            if (root / "version-unavailable").exists():
+                self.send_error(503); return
             body = json.dumps(identity).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
@@ -80,7 +84,8 @@ class StudioLauncherTests(unittest.TestCase):
             free.bind(("127.0.0.1", 0))
             self.port = free.getsockname()[1]
         self.policy = LauncherPolicy(poll_interval=.015, probe_timeout=.06, handover_timeout=.12,
-                                     stable_seconds=.075, stop_grace_seconds=1, drain_timeout=1)
+                                     stable_seconds=.075, unresponsive_seconds=.12, stop_grace_seconds=1,
+                                     drain_timeout=1)
         self.output, self.errors = io.StringIO(), io.StringIO()
 
     def config(self, **values):
@@ -114,8 +119,12 @@ class StudioLauncherTests(unittest.TestCase):
     def wait_for(self, predicate, timeout=4):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if predicate():
-                return
+            try:
+                if predicate():
+                    return
+            except PermissionError:
+                # Windows can briefly deny a read during atomic receipt replacement.
+                pass
             time.sleep(.015)
         self.fail("isolated fixture did not reach expected state")
 
@@ -464,6 +473,70 @@ finally:
         launcher.stop_event.set()
         worker.join(4)
         self.assertEqual(result, [0])
+
+    def test_sustained_outage_is_logged_once_without_interrupting_the_existing_pipeline(self):
+        self.config(ready=True, lifetime=20)
+        launcher = self.launcher()
+        worker, result = self.background(launcher)
+        self.wait_for(lambda: bool(launcher.receipt["attempts"] and launcher.receipt["attempts"][0]["stable_ready"]))
+        path = self.root / "version-unavailable"
+        path.touch()
+        self.wait_for(lambda: self.receipt(launcher)["status"] == "unresponsive")
+        self.assertIsNone(launcher.child.poll())
+        time.sleep(.16)
+        receipt = self.receipt(launcher)
+        self.assertEqual(receipt["attempts"][0]["outage_count"], 1)
+        self.assertIsNone(receipt["attempts"][0]["last_outage"]["responding_again_at"])
+        self.assertEqual(receipt["restart_count"], 0)
+        self.assertEqual(self.output.getvalue().count("持續無法回應"), 1)
+
+        path.unlink()
+        self.wait_for(lambda: self.receipt(launcher)["status"] == "ready")
+        self.assertTrue(self.receipt(launcher)["attempts"][0]["last_outage"]["responding_again_at"])
+        self.assertEqual(len(self.launches()), 1)
+        launcher.stop_event.set()
+        worker.join(4)
+        self.assertEqual(result, [0])
+
+    def test_editing_shipped_files_does_not_report_a_healthy_old_version_as_unresponsive(self):
+        self.config(ready=True, lifetime=20)
+        launcher = self.launcher()
+        worker, result = self.background(launcher)
+        self.wait_for(lambda: bool(launcher.receipt["attempts"] and launcher.receipt["attempts"][0]["stable_ready"]))
+        (self.root / "edited_file.py").write_text("# new source\n", encoding="utf-8")
+        time.sleep(.3)
+        receipt = self.receipt(launcher)
+        self.assertEqual(receipt["status"], "ready")
+        self.assertNotIn("outage_count", receipt["attempts"][0])
+        self.assertEqual(self.output.getvalue().count("持續無法回應"), 0)
+        launcher.stop_event.set()
+        worker.join(4)
+        self.assertEqual(result, [0])
+
+    def test_stuck_owned_child_records_stop_timeout_without_starting_another_writer(self):
+        launcher = self.launcher()
+        stuck = Mock(pid=987654321)
+        stuck.poll.return_value = None
+        stuck.wait.side_effect = subprocess.TimeoutExpired("owned-fixture", 1)
+
+        def start_stuck(attempt):
+            launcher.child = stuck
+            attempt["child_pid"] = stuck.pid
+            launcher.stop_event.set()
+            return [], threading.Event()
+
+        launcher._start_attempt = start_stuck
+        with patch("os.kill" if os.name == "nt" else "os.killpg"):
+            self.assertEqual(launcher.run(), 1)
+        receipt = self.receipt(launcher)
+        self.assertEqual(receipt["status"], "stop_blocked")
+        self.assertEqual(receipt["restart_count"], 0)
+        self.assertEqual(len(receipt["attempts"]), 1)
+        self.assertEqual(receipt["attempts"][0]["decision"], "stop_timeout")
+        self.assertIsNone(receipt["attempts"][0]["original_exit_code"])
+        stuck.terminate.assert_called_once_with()
+        stuck.kill.assert_called_once_with()
+        self.assertEqual(stuck.wait.call_count, 3)
 
 
 if __name__ == "__main__":

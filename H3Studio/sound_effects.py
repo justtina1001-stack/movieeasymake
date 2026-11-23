@@ -89,11 +89,12 @@ def _atomic_json(path, value):
 
 
 class SoundEffectJobManager:
-    def __init__(self, data_dir, gpu_lock, *, comfy=None):
+    def __init__(self, data_dir, gpu_lock, *, comfy=None, runtime_data_dir=None):
         self.data_dir = Path(data_dir)
+        self.runtime_data_dir = Path(runtime_data_dir) if runtime_data_dir is not None else self.data_dir
         self.job_dir = self.data_dir / "sfx_jobs"
         self.output_dir = self.data_dir / "sfx_outputs"
-        self.runtime_dir = self.data_dir / "sfx_runtime"
+        self.runtime_dir = self.runtime_data_dir / "sfx_runtime"
         self.python_path = self.runtime_dir / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         self.model_dir = self.runtime_dir / "models/moss-soundeffect-v2.0"
         self.worker_path = Path(__file__).with_name("sound_effects_worker.py")
@@ -125,7 +126,7 @@ class SoundEffectJobManager:
                  "connection_mode": getattr(self.comfy, "mode", "local"), "can_install": False}
         try:
             from setup_sound_effects import probe_installation
-            result = probe_installation(self.data_dir)
+            result = probe_installation(self.runtime_data_dir)
             if isinstance(result, dict):
                 state.update({key: result[key] for key in ("installed", "runtime_installed", "model_installed", "state", "error") if key in result})
         except (ImportError, OSError, ValueError):

@@ -88,16 +88,17 @@ from shortfilm import (
 )
 from settings import ConnectionSettings, SettingsError, SettingsStore
 from studio_startup import _read_local_http, plan_startup, probe_studio
-from studio_runtime_identity import current_studio_identity, studio_source_fingerprint
+from studio_runtime_identity import current_studio_identity, studio_data_directory, studio_source_fingerprint
 
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
-DATA_DIR = APP_DIR / "data"
+INSTALLATION_DATA_DIR = APP_DIR / "data"
+DATA_DIR = studio_data_directory(APP_DIR)
 ASSET_DIR = DATA_DIR / "assets"
 JOB_DIR = DATA_DIR / "jobs"
 OUTPUT_DIR = DATA_DIR / "outputs"
-CONFIG_PATH = APP_DIR / "config.json"
+CONFIG_PATH = (APP_DIR if DATA_DIR == INSTALLATION_DATA_DIR else DATA_DIR) / "config.json"
 SAFE_ID = re.compile(r"^[a-f0-9]{32}$")
 MAX_JOB_NAME_LENGTH = 80
 INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -129,7 +130,7 @@ def utc_now() -> str:
 # static files on disk have been updated. Rehashing inside the endpoint would
 # incorrectly claim that the old process had loaded the new implementation.
 STUDIO_RUNTIME_VERSION = {
-    **current_studio_identity(APP_DIR),
+    **current_studio_identity(APP_DIR, DATA_DIR),
     "started_at": utc_now(),
     "pid": os.getpid(),
     "supervised_recovery": os.environ.get("H3_STUDIO_SUPERVISED_RECOVERY") == "1",
@@ -2551,9 +2552,9 @@ def create_app() -> web.Application:
     jobs = JobManager(assets, comfy)
     music_installer = Music3Installer(comfy)
     music_jobs = MusicJobManager(comfy, DATA_DIR, jobs.gpu_lock, music_installer)
-    voice_installer = VoiceInstaller(DATA_DIR)
+    voice_installer = VoiceInstaller(INSTALLATION_DATA_DIR)
     voice_jobs = VoiceJobManager(DATA_DIR, jobs.gpu_lock, voice_installer, assets.path_for, comfy=comfy)
-    sfx_jobs = SoundEffectJobManager(DATA_DIR, jobs.gpu_lock, comfy=comfy)
+    sfx_jobs = SoundEffectJobManager(DATA_DIR, jobs.gpu_lock, comfy=comfy, runtime_data_dir=INSTALLATION_DATA_DIR)
     gateway = SharedComfyGateway(DATA_DIR, voice_installer=voice_installer, voice_jobs=voice_jobs, voice_assets=assets)
     voice_jobs.before_local_generate = gateway.wait_for_engine_idle
     sfx_jobs.before_local_generate = gateway.wait_for_engine_idle
@@ -3875,7 +3876,7 @@ def main() -> None:
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     try:
-        launch = plan_startup(args.port, auto_port=args.auto_port,
+        launch = plan_startup(args.port, auto_port=args.auto_port, lock_file=DATA_DIR / ".studio-startup.lock",
                               required_editor_capabilities=("position_keyframes", "speed_curves", "overlay_tracks", "text_style", "generated_video_thumbnails", "clip_animations", "clip_transitions", "text_fonts", "text_idle_animations", "transition_effects", "reference_transitions", "color_adjustments"))
         if launch.existing:
             verify_running_studio(launch.port)
@@ -3906,12 +3907,15 @@ def main() -> None:
 
             app.on_startup.append(schedule_browser)
             app.on_cleanup.append(cleanup_browser)
-        web.run_app(app, sock=launch.sock, print=lambda message: print(message, flush=True))
+        from studio_event_loop import new_studio_event_loop
+
+        web.run_app(app, sock=launch.sock, loop=new_studio_event_loop(),
+                    print=lambda message: print(message, flush=True))
     finally:
-        if launch.sock is not None:
-            launch.sock.close()
         if getattr(launch, "lock", None) is not None:
             launch.lock.close()
+        if launch.sock is not None:
+            launch.sock.close()
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 import app as studio
 import studio_startup as startup
-from studio_runtime_identity import current_studio_identity, studio_source_fingerprint, studio_workspace_fingerprint
+from studio_runtime_identity import current_studio_identity, studio_data_directory, studio_source_fingerprint, studio_workspace_fingerprint
 
 
 class StudioStartupTests(unittest.TestCase):
@@ -287,6 +287,25 @@ class StudioStartupTests(unittest.TestCase):
                                    text=True, capture_output=True, timeout=3,
                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_recovered_profile_has_its_own_data_directory_and_service_identity(self):
+        root = self.workspace()
+        default = root / "data"
+        recovered = default / "workspaces" / "recovery-test"
+        recovered.mkdir(parents=True)
+        old_identity = current_studio_identity(root)
+        self.assertEqual(studio_data_directory(root), default.resolve())
+        marker = default / ".active-workspace"
+        marker.write_text("recovery-test\n", encoding="utf-8")
+        self.assertEqual(studio_data_directory(root), recovered.resolve())
+        new_identity = current_studio_identity(root)
+        self.assertEqual(new_identity["source_fingerprint"], old_identity["source_fingerprint"])
+        self.assertNotEqual(new_identity["workspace_fingerprint"], old_identity["workspace_fingerprint"])
+        self.assertEqual(current_studio_identity(root, default), old_identity)
+        for unverified in ("../data", "missing-profile"):
+            marker.write_text(unverified, encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                studio_data_directory(root)
 
     def test_runtime_version_matches_before_reusing_ready_workspace(self):
         version = {**studio.STUDIO_RUNTIME_VERSION, "pid": 12345, "started_at": "2020-01-01T00:00:00+00:00"}

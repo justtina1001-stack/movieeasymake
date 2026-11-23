@@ -21,7 +21,7 @@ class StudioEntrypointTests(unittest.TestCase):
             patch.object(studio.webbrowser, "open") as browser,
         ):
             studio.main()
-        select.assert_called_once_with(8787, auto_port=True,
+        select.assert_called_once_with(8787, auto_port=True, lock_file=studio.DATA_DIR / ".studio-startup.lock",
                                        required_editor_capabilities=("position_keyframes", "speed_curves", "overlay_tracks", "text_style", "generated_video_thumbnails", "clip_animations", "clip_transitions", "text_fonts", "text_idle_animations", "transition_effects", "reference_transitions", "color_adjustments"))
         create.assert_not_called()
         version.assert_called_once_with(8789, "/api/studio/version", 1.5,
@@ -36,7 +36,7 @@ class StudioEntrypointTests(unittest.TestCase):
             patch.object(studio.webbrowser, "open") as browser,
         ):
             studio.main()
-        select.assert_called_once_with(8789, auto_port=False,
+        select.assert_called_once_with(8789, auto_port=False, lock_file=studio.DATA_DIR / ".studio-startup.lock",
                                        required_editor_capabilities=("position_keyframes", "speed_curves", "overlay_tracks", "text_style", "generated_video_thumbnails", "clip_animations", "clip_transitions", "text_fonts", "text_idle_animations", "transition_effects", "reference_transitions", "color_adjustments"))
         browser.assert_not_called()
 
@@ -82,16 +82,19 @@ class StudioEntrypointTests(unittest.TestCase):
     def test_reserved_socket_is_passed_to_aiohttp_and_closed(self):
         sock = Mock()
         lock = Mock()
+        loop = Mock()
         application = web.Application()
         with (
             patch("sys.argv", ["app.py", "--auto-port", "--no-browser"]),
             patch.object(studio, "plan_startup", return_value=SimpleNamespace(port=8790, existing=False, sock=sock, lock=lock)),
             patch.object(studio, "create_app", return_value=application),
+            patch("studio_event_loop.new_studio_event_loop", return_value=loop),
             patch.object(studio.web, "run_app") as run,
         ):
             studio.main()
         self.assertIs(run.call_args.args[0], application)
         self.assertIs(run.call_args.kwargs["sock"], sock)
+        self.assertIs(run.call_args.kwargs["loop"], loop)
         self.assertNotIn("port", run.call_args.kwargs)
         self.assertNotIn("host", run.call_args.kwargs)
         sock.close.assert_called_once()
