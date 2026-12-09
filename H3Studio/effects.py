@@ -5,6 +5,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import logging
 import math
 from pathlib import Path
 import re
@@ -19,16 +20,17 @@ from aiohttp import web
 import av
 from PIL import Image, ImageOps
 
-from domain import compile_request, required_asset_ids
+from domain import RequestError, compile_request, required_asset_ids, validate_runtime_inventory
 from effects_spec import EFFECT_MODELS, MAX_RETIME_SOURCE_DURATION
 from generation_review import GenerationReviewError, GenerationReviewStore, prompt_review_item, review_digest
 from queue_cancel import QueueCancelError
-from video_models import VIDEO_MODEL_DMAD, video_model_profiles
+from video_models import video_model_profiles
 
 
 SAFE_ID = re.compile(r"[a-f0-9]{32}\Z")
 SAFE_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,179}\Z")
 ACTIVE = {"queued", "generating", "matting", "looping", "checking", "exporting"}
+DELETABLE = {"completed", "needs_adjustment", "failed", "cancelled", "interrupted"}
 CHILD_ACTIVE = {"queued", "preparing", "running", "awaiting_review"}
 MODELS = set(EFFECT_MODELS)
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
@@ -37,6 +39,7 @@ OUTPUT_EXTENSIONS = {".zip", ".mp4", ".png", ".json"}
 POSTPROCESS_FIELDS = {"timing_mode", "trim_start", "duration", "fps", "width", "height", "black_level", "softness",
                       "temporal_smoothing", "loop_blend", "playback", "anchor"}
 MAX_SOURCE_BYTES = 1024**3
+LOGGER = logging.getLogger(__name__)
 STAGE_LABELS = {"queued": "等待處理", "generating": "生成原始影片", "matting": "整理透明邊緣",
                 "looping": "整理循環接縫", "checking": "檢查透明與循環品質", "exporting": "匯出 PNG 序列", "completed": "處理完成",
                 "needs_adjustment": "需要檢查與調整", "failed": "處理失敗", "cancelled": "已取消",
@@ -44,6 +47,10 @@ STAGE_LABELS = {"queued": "等待處理", "generating": "生成原始影片", "m
 
 
 class EffectStateError(ValueError):
+    pass
+
+
+class EffectEngineUnavailable(RuntimeError):
     pass
 
 
@@ -196,6 +203,9 @@ class EffectJobManager:
     async def preview(self, payload):
         from effects_spec import normalize_effect_spec, build_effect_generation_payload, validate_effect_compiled
         spec = normalize_effect_spec(payload)
+        use_original_prompt = payload.get("use_original_prompt", False)
+        if not isinstance(use_original_prompt, bool):
+            raise ValueError("使用原文的設定須為布林值。")
         info, snapshot, compiled, prepared, generation = None, None, None, None, None
         warnings = ["特效透明度由黑底素材推估，請在白底與棋盤格預覽確認柔光、煙塵及邊緣。"]
         if spec["source_mode"] in {"image", "video"}:
@@ -206,6 +216,8 @@ class EffectJobManager:
                 check_source_range(spec, info)
         if spec["source_mode"] != "video":
             raw = build_effect_generation_payload(spec)
+            if use_original_prompt:
+                raw["translate_directions"] = False
             if spec["source_mode"] == "image":
                 initial = compile_request(raw)
                 reference = await asyncio.to_thread(self.prepare_image, path, spec, initial.width, initial.height)
@@ -213,8 +225,6 @@ class EffectJobManager:
             prepared = await self.app["prepare_generation_payload"](raw)
             compiled = compile_request(prepared)
             validate_effect_compiled(compiled)
-            if compiled.video_model == VIDEO_MODEL_DMAD:
-                await self.app["verify_video_recipe"](compiled)
             for identifier in required_asset_ids(compiled):
                 self.assets.path_for(identifier)
             check_source_range(spec, {"duration": compiled.actual_duration})
@@ -230,6 +240,21 @@ class EffectJobManager:
         return {"spec": public_spec, "prompt": compiled.prompt if compiled else "使用匯入影片，執行黑底透明處理、循環檢查及固定畫布序列輸出；不送出影片生成。",
                 "generation": generation, "source_info": info, "warnings": list(dict.fromkeys(warnings)), **receipt}
 
+    async def check_generation_ready(self, compiled):
+        comfy = self.app["comfy"]
+        try:
+            stats = await comfy.system_stats()
+            inventory = await comfy.model_inventory(refresh=True) if stats else None
+        except (RuntimeError, OSError, aiohttp.ClientError, asyncio.TimeoutError) as error:
+            raise EffectEngineUnavailable("暫時無法確認影片模型狀態，稿件已保留，請稍後重試。") from error
+        if inventory is None:
+            message = "影片引擎正在啟動。" if comfy.is_starting else "影片引擎暫時無法連線。"
+            raise EffectEngineUnavailable(message + "稿件已保留，請在模型就緒後重試。")
+        try:
+            validate_runtime_inventory(compiled, inventory)
+        except RequestError as error:
+            raise EffectEngineUnavailable(str(error)) from error
+
     async def create(self, submitted):
         if not isinstance(submitted, dict):
             raise GenerationReviewError("特效確認資料格式錯誤，請重新預覽。")
@@ -242,8 +267,9 @@ class EffectJobManager:
                 raise GenerationReviewError("這份確認稿不屬於特效動畫，請重新預覽。")
             if ((context.get("prepared") or {}).get("h3_translation") or {}).get("status") in {"unavailable", "failed"} and not original_confirmed:
                 raise GenerationReviewError("英文整理未完成，請先明確確認使用目前原文稿，或重新預覽重試整理；尚未送出生成。")
-            if reviewed["compiled"] and reviewed["compiled"].video_model == VIDEO_MODEL_DMAD:
-                await self.app["verify_video_recipe"](reviewed["compiled"])
+            compiled = reviewed["compiled"]
+            if compiled is not None:
+                await self.check_generation_ready(compiled)
             spec = context["spec"]
             if spec["source_mode"] in {"video", "image"}:
                 current = await asyncio.to_thread(source_snapshot, self.source_asset(spec))
@@ -255,16 +281,16 @@ class EffectJobManager:
                    "status": "queued", "stage": STAGE_LABELS["queued"], "progress": 0, "error": None,
                    "child_job_id": None, "source_info": context.get("source_info"), "source_snapshot": context.get("source_snapshot"),
                    "source_file": None, "source_sha256": None, "prepared": context.get("prepared"),
-                   "reviewed_prompt": reviewed["compiled"].prompt if reviewed.get("compiled") else None,
+                   "reviewed_prompt": compiled.prompt if compiled else None,
                    "original_prompt_confirmed": original_confirmed,
-                   "recipe_digest": review_digest({"spec": spec, "prompt": reviewed["compiled"].prompt if reviewed.get("compiled") else None}),
+                   "recipe_digest": review_digest({"spec": spec, "prompt": compiled.prompt if compiled else None}),
                    "files": [], "qa": None, "result": None, "revision": 0, "attempts": [],
                    "operation_revision": 0,
                    "created_at": utc_now(), "updated_at": utc_now()}
             self.jobs[identifier] = job
             self.update(identifier)
             self.cancel_events[identifier] = threading.Event()
-            self.tasks[identifier] = asyncio.create_task(self._run(identifier, reviewed.get("compiled")))
+            self.tasks[identifier] = asyncio.create_task(self._run(identifier, compiled))
             self.reviews.consume(token)
             return self.public(job)
         except BaseException:
@@ -476,6 +502,52 @@ class EffectJobManager:
                     operation_revision=job.get("operation_revision", 0) + 1)
         return self.public(job)
 
+    def _owned_output(self, identifier):
+        root = self.output_dir.resolve()
+        path = root / identifier
+        if path.is_symlink() or path.resolve() != path:
+            raise EffectStateError("特效輸出路徑超出這筆工作的資料夾，已停止刪除。")
+        return path
+
+    def _cleanup_deleted_job(self, marker):
+        try:
+            if marker.with_suffix(".json").exists():
+                return False
+            output = self._owned_output(marker.stem)
+            if output.exists():
+                shutil.rmtree(output)
+            marker.unlink(missing_ok=True)
+            return True
+        except (OSError, EffectStateError):
+            LOGGER.warning("Could not clean up deleted effect %s", marker.stem, exc_info=True)
+            return False
+
+    async def cleanup_deleted_jobs(self):
+        for marker in self.job_dir.glob("*.deleted"):
+            if SAFE_ID.fullmatch(marker.stem):
+                await asyncio.to_thread(self._cleanup_deleted_job, marker)
+
+    async def delete(self, identifier):
+        self.get(identifier)
+        async with self.job_locks.setdefault(identifier, asyncio.Lock()):
+            job = self.get(identifier)
+            task, worker = self.tasks.get(identifier), self.workers.get(identifier)
+            if job["status"] not in DELETABLE or any(item and not item.done() for item in (task, worker)):
+                raise EffectStateError("特效仍在處理，請等待完成，或取消並等待狀態更新後再刪除。")
+            self._owned_output(identifier)
+            record = self.job_dir / f"{identifier}.json"
+            marker = record.with_suffix(".deleted")
+            # Commit removal from the work list before deleting files. The marker
+            # survives a locked download or an interrupted filesystem cleanup.
+            try:
+                record.rename(marker)
+            except OSError as error:
+                raise EffectStateError("無法更新這筆特效工作紀錄，請稍後再試。") from error
+            for collection in (self.jobs, self.tasks, self.workers, self.cancel_events, self.job_locks):
+                collection.pop(identifier, None)
+            cleaned = await asyncio.to_thread(self._cleanup_deleted_job, marker)
+            return {"deleted": True, "job_id": identifier, "cleanup_pending": not cleaned}
+
     def file_path(self, identifier, name):
         job = self.get(identifier)
         if not SAFE_FILE.fullmatch(name or ""):
@@ -503,6 +575,7 @@ def register_effect_routes(app, static_dir, data_dir):
     manager = EffectJobManager(app, data_dir)
     app["effect_jobs"] = manager
     app["effects_reviews"] = manager.reviews
+    preview_capabilities = {"original_prompt_preview_supported": True, "preview_while_starting_supported": True}
 
     @web.middleware
     async def errors(request, handler):
@@ -516,6 +589,8 @@ def register_effect_routes(app, static_dir, data_dir):
             return web.json_response({"error": str(error)}, status=409)
         except EffectStateError as error:
             return web.json_response({"error": str(error)}, status=409)
+        except EffectEngineUnavailable as error:
+            return web.json_response({"error": str(error)}, status=503)
         except QueueCancelError as error:
             return web.json_response({"error": str(error)}, status=error.status)
         except (ValueError, TypeError, OSError) as error:
@@ -533,21 +608,24 @@ def register_effect_routes(app, static_dir, data_dir):
         return json_response({"items": effect_catalog(), "defaults": normalize_effect_spec({}),
                               "limits": {"max_frames": 300, "max_source_bytes": MAX_SOURCE_BYTES,
                                          "source_duration_min": 5, "source_duration_max": 15},
-                              "models": sorted(MODELS)})
+                              "models": sorted(MODELS), **preview_capabilities})
 
     async def status(request):
+        comfy = app["comfy"]
         try:
-            stats = await app["comfy"].system_stats()
-            inventory = await app["comfy"].model_inventory() if stats else {}
+            stats = await comfy.system_stats()
+            inventory = await comfy.model_inventory() if stats else {}
             profiles = [item for item in video_model_profiles(inventory) if item["id"] in MODELS]
             for profile in profiles:
                 profile["ready"] = any(profile.get("mode_ready", {}).get(mode) is True for mode in ("t2v", "fl2va"))
                 if not profile["ready"]:
                     profile["error"] = profile.get("error") or "特效需要對應的文生／單圖影片配方模型，請先補齊。"
-            return json_response({"ready": bool(stats) and any(item["ready"] for item in profiles), "import_ready": True,
-                                  "models": profiles, "error": None if stats else "影片引擎暫時無法連線；仍可匯入既有影片進行特效後製。"})
-        except (RuntimeError, aiohttp.ClientError, asyncio.TimeoutError) as error:
-            return json_response({"ready": False, "import_ready": True, "models": [], "error": str(error)})
+            ready = bool(stats) and any(item["ready"] for item in profiles)
+            error = None if stats else "影片引擎暫時無法連線；仍可匯入既有影片進行特效後製。"
+        except (RuntimeError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            ready, profiles, error = False, [], str(exc)
+        return json_response({"ready": ready, "starting": comfy.is_starting, "import_ready": True,
+                              "models": profiles, "error": error, **preview_capabilities})
 
     async def preview(request):
         return json_response(await manager.preview(await request.json()))
@@ -557,7 +635,7 @@ def register_effect_routes(app, static_dir, data_dir):
 
     async def listing(request):
         items = sorted(manager.jobs.values(), key=lambda item: item["created_at"], reverse=True)
-        return json_response({"items": [manager.public(item) for item in items]})
+        return json_response({"items": [manager.public(item) for item in items], "delete_supported": True})
 
     async def detail(request):
         return json_response(manager.public(manager.get(request.match_info["job_id"])))
@@ -569,6 +647,9 @@ def register_effect_routes(app, static_dir, data_dir):
     async def cancel(request):
         return json_response(await manager.cancel(request.match_info["job_id"]))
 
+    async def delete(request):
+        return json_response(await manager.delete(request.match_info["job_id"]))
+
     async def file(request):
         path = manager.file_path(request.match_info["job_id"], request.match_info["name"])
         headers = {"Cache-Control": "no-store"}
@@ -579,6 +660,9 @@ def register_effect_routes(app, static_dir, data_dir):
     async def cleanup(_):
         await manager.shutdown()
 
+    async def cleanup_deleted_jobs(_):
+        await manager.cleanup_deleted_jobs()
+
     app.router.add_get("/effects", page)
     app.router.add_get("/api/effects/catalog", catalog)
     app.router.add_get("/api/effects/status", status)
@@ -586,8 +670,10 @@ def register_effect_routes(app, static_dir, data_dir):
     app.router.add_get("/api/effects/jobs", listing)
     app.router.add_post("/api/effects/jobs", create)
     app.router.add_get("/api/effects/jobs/{job_id}", detail)
+    app.router.add_delete("/api/effects/jobs/{job_id}", delete)
     app.router.add_post("/api/effects/jobs/{job_id}/retry", retry)
     app.router.add_post("/api/effects/jobs/{job_id}/cancel", cancel)
     app.router.add_get("/api/effects/jobs/{job_id}/files/{name}", file)
+    app.on_startup.append(cleanup_deleted_jobs)
     app.on_cleanup.append(cleanup)
     return manager

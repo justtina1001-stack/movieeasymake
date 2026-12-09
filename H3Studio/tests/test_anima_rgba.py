@@ -140,7 +140,7 @@ class AnimaCapabilityTests(unittest.IsolatedAsyncioTestCase):
         status = await image_capabilities(comfy)
         self.assertTrue(status["ready"])
         self.assertFalse(any(profile["ready"] for profile in status["variants"][:3]))
-        profile = status["variants"][-1]
+        profile = next(item for item in status["variants"] if item["id"] == "anima_rgba")
         self.assertEqual(profile["id"], "anima_rgba")
         self.assertEqual(status["anima_rgba"], profile)
         self.assertTrue(profile["ready"])

@@ -11,7 +11,7 @@ os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 
 from huggingface_hub import hf_hub_download
 
-from model_updates import load_model_manifest
+from model_updates import check_custom_node_compatibility, load_model_manifest
 
 
 def event(progress: int, step: str, **extra: object) -> None:
@@ -31,6 +31,7 @@ def run(command: list[str], cwd: Path | None = None) -> str:
 
 
 def install_custom_node(comfy_root: Path, item: dict[str, object]) -> None:
+    check_custom_node_compatibility(comfy_root, [item])
     destination = comfy_root / "custom_nodes" / str(item["target"])
     expected_url = str(item["repo_url"])
     revision = str(item["revision"])
@@ -76,6 +77,7 @@ def main() -> None:
     files = manifest["files"]
     event(2, f"檢查模型版本 {manifest['version']}")
     custom_nodes = manifest["custom_nodes"]
+    check_custom_node_compatibility(target, custom_nodes)
     for index, item in enumerate(custom_nodes, start=1):
         event(3, f"更新加速節點 {index}/{len(custom_nodes)}：{item['target']}")
         install_custom_node(target, item)

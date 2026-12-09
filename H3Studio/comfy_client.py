@@ -23,7 +23,7 @@ from video_models import (FASTH3_FILENAME, FASTH3_SIZE, VIDEO_MODEL_FAST, PIKA_L
                           dmad_h3_node_support, dmad_h3_memory_node_support,
                           PIKA_LORA_SIZE, REF_PATCH_FILENAME, REF_PATCH_SIZE, blackwell_device,
                           fasth3_node_support, input_choices, pika_node_support, ref_patch_node_support,
-                          freevideo_node_support, freevideo_preview_node_support)
+                          freevideo_node_support, freevideo_preview_node_support, freevideo_fast_node_support)
 
 from settings import ConnectionSettings
 from runtime_env import inspect_python_candidates
@@ -31,6 +31,7 @@ from queue_snapshot import fetch_queue_snapshot
 from queue_cancel import cancel_queue_prompt
 from engine_prompt_presence import EnginePromptPresenceGuard, ComfyJobMissingError
 from freevideo_preview_output import freevideo_preview_api_ready
+from freevideo_runtime import freevideo_fast_api_ready
 
 
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -226,7 +227,7 @@ class ComfyClient:
                         "pika_nodes_ready": False, "ref_patch_nodes_ready": False, "dmad_h3_nodes_ready": False,
                         "dmad_h3_memory_node_ready": False,
                        "freevideo_nodes_ready": False, "freevideo_runtime_ready": False,
-                       "freevideo_preview_supported": False})
+                       "freevideo_preview_supported": False, "freevideo_fast_supported": False})
         capability_nodes = (
             "H3MemoryOptimization", "H3SparseAttention", "BlockSparseAttention", "MiniMaxH3SigmaShift",
             "MiniMaxH3ImageToVideo", "MiniMaxH3ReferenceToVideo", "MiniMaxH3AddGuide",
@@ -271,6 +272,7 @@ class ComfyClient:
         result["ref_patch_nodes_ready"] = ref_patch_node_support(schemas)
         result["freevideo_nodes_ready"] = freevideo_node_support(schemas)
         preview_nodes = freevideo_preview_node_support(schemas)
+        fast_nodes = freevideo_fast_node_support(schemas)
         if result["freevideo_nodes_ready"]:
             if self.mode == "local":
                 try:
@@ -279,6 +281,8 @@ class ComfyClient:
                     result["freevideo_runtime_ready"] = isinstance(runtime, dict) and runtime.get("ready") is True
                     if result["freevideo_runtime_ready"] and preview_nodes and runtime.get("preview_compatible") is True:
                         result["freevideo_preview_supported"] = await freevideo_preview_api_ready(base_url, headers=headers)
+                    if result["freevideo_runtime_ready"] and fast_nodes and runtime.get("fast_compatible") is True:
+                        result["freevideo_fast_supported"] = await freevideo_fast_api_ready(base_url, headers=headers)
                     if not result["freevideo_runtime_ready"]:
                         result["freevideo_runtime_error"] = str(runtime.get("error") or "FreeVideo 獨立環境尚未完成。") if isinstance(runtime, dict) else "FreeVideo 獨立環境尚未完成。"
                 except (ImportError, OSError, ValueError, TypeError, KeyError):
@@ -295,6 +299,9 @@ class ComfyClient:
                                 result["freevideo_runtime_ready"] = isinstance(runtime, dict) and runtime.get("ready") is True
                                 result["freevideo_preview_supported"] = (result["freevideo_runtime_ready"]
                                     and preview_nodes and runtime.get("preview_supported") is True)
+                                if result["freevideo_runtime_ready"] and fast_nodes:
+                                    result["freevideo_fast_supported"] = (runtime.get("fast_supported") is True
+                                        or await freevideo_fast_api_ready(base_url, headers=headers, require_compatible=True))
                 except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, UnicodeError):
                     pass
                 if not result["freevideo_runtime_ready"]:

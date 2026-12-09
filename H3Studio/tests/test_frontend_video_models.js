@@ -27,7 +27,7 @@ function fixture() {
     renderMgAnimation(){},renderReferences(){},renderStoryboards(){},uid:()=>'',
     setMode(mode){c.state.mode=mode;},async loadJobRecipe(){return c.recipe;},toast(){},
   });
-  for (const name of ['currentSettings','persistForm','restoreForm','videoModelSelectionError','videoModelHint','syncVideoModelStatus','rememberH3ModelSettings','changeVideoModel','freevideoPreviewSelectionError','syncQualityMode','syncShortFilmAcceleration','recipeAsset','originalGenerationRequest','applyJobRecipe','generationReviewPromptText']) {
+  for (const name of ['currentSettings','persistForm','restoreForm','videoModelSelectionError','videoModelHint','syncVideoModelStatus','rememberH3ModelSettings','changeVideoModel','freevideoPreviewSelectionError','freevideoFastSelectionError','syncFreevideoFastOption','syncQualityMode','syncShortFilmAcceleration','recipeAsset','originalGenerationRequest','applyJobRecipe','generationReviewPromptText']) {
     const start=source.search(new RegExp(`(?:async )?function ${name}\\(`));
     assert.notEqual(start,-1,name);
     vm.runInContext(source.slice(start,source.indexOf('\n}',start)+2),c);
@@ -261,11 +261,30 @@ test('a newly applied H3 history becomes the preferences preserved by the next d
 
 test('generation review shows the FreeVideo two-pass recipe and preserves the exact sent prompt',()=>{
   const {c}=fixture();const prompt='subject_definitions:\n<Subject 1>\ndetailed_description:\n<d>[Chinese] 原句不改。</d>';
-  for(const [quality,steps] of [['light','8＋3 步（兩階段）'],['medium','8＋3 步（兩階段）'],['high','16 步（單階段）'],['max','20 步（單階段）']]) {
+  for(const [quality,steps] of [['fast','2 步（單階段）'],['light','8＋3 步（兩階段）'],['medium','8＋3 步（兩階段）'],['high','16 步（單階段）'],['max','20 步（單階段）']]) {
     const review=c.generationReviewPromptText({video_model:'freevideo_vdn_h3',freevideo_quality:quality,steps:8,prompt,actual_duration:5.167});
     assert.match(review,/模型：FreeVideo／VDN-H3/);assert.ok(review.includes('採樣步數：'+steps));assert.ok(review.endsWith(prompt));
     assert.ok(review.includes('FreeVideo '+quality[0].toUpperCase()+quality.slice(1)));
   }
+});
+
+test('FreeVideo Fast remains disabled until the adapter is verified and shows the actual two-step recipe',()=>{
+  const {c,element}=fixture();
+  c.videoModelSupported=true;
+  c.videoModelProfiles=[{id:'freevideo_vdn_h3',ready:true,freevideo_fast_supported:false}];
+  element('#videoModel').value='freevideo_vdn_h3';
+  element('#freevideoQuality').options=[{value:'fast'},{value:'medium'}];
+  element('#freevideoQuality').value='fast';
+  c.syncQualityMode(864,480);
+  assert.equal(element('#freevideoQuality').options[0].disabled,true);
+  assert.match(c.videoModelSelectionError('freevideo_vdn_h3','t2v'),/install-fast/);
+  assert.equal(element('#freevideoQuality').value,'fast');
+  c.videoModelProfiles[0].freevideo_fast_supported=true;
+  c.syncQualityMode(864,480);
+  assert.equal(element('#freevideoQuality').options[0].disabled,false);
+  assert.equal(c.videoModelSelectionError('freevideo_vdn_h3','t2v'),'');
+  assert.equal(c.currentSettings().steps,2);
+  assert.match(element('#freevideoQualityHint').textContent,/單階段 2 步/);
 });
 
 test('short-film FreeVideo settings expose a separate quality without rewriting stored H3 preferences',()=>{

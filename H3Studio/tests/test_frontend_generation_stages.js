@@ -34,7 +34,7 @@ function fixture() {
     toast(message) { c.messages.push(message); }, async loadJobs() { if (c.listFailed) throw new Error('list offline'); },
     async api(url, options) { c.calls.push({url, payload:JSON.parse(options.body)}); return url === '/api/compile' ? prep.promise : submission.promise; },
   });
-  const names = ['setButtonBusy','escapeHtml','originalGenerationRequest','validateReplacementSourceCompilation','videoModelSelectionError','freevideoPreviewSelectionError',
+  const names = ['setButtonBusy','escapeHtml','originalGenerationRequest','validateReplacementSourceCompilation','videoModelSelectionError','freevideoPreviewSelectionError','freevideoFastSelectionError','syncFreevideoFastOption',
     'generationPreflightSignature','showGenerationPreflight','prepareGeneration','showGenerationStage',
     'finishGenerationReview','chooseGenerationOriginal','generationReviewPromptText','requestGenerationReview','compilePreview','renderVideo','restoreForm','changeQualityMode','loadJobRecipe','reviewFreevideoRefinement'];
   for (const name of names) {

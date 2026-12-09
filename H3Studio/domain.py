@@ -16,7 +16,7 @@ from video_models import (FASTH3_FILENAME, FASTH3_STEPS, VIDEO_MODEL_FAST, VIDEO
                           VIDEO_MODEL_DMAD, VIDEO_MODEL_LORAS,
                           VIDEO_MODEL_PIKA, VIDEO_MODEL_REF_PATCH,
                           VIDEO_MODEL_FREEVIDEO, FREEVIDEO_QUALITY_RECIPES, FREEVIDEO_REFERENCE_WARNING,
-                          FREEVIDEO_PREVIEW_MODES, FREEVIDEO_PREVIEW_QUALITIES, FREEVIDEO_PREVIEW_UNAVAILABLE,
+                          FREEVIDEO_PREVIEW_MODES, FREEVIDEO_PREVIEW_QUALITIES, FREEVIDEO_PREVIEW_UNAVAILABLE, FREEVIDEO_FAST_UNAVAILABLE,
                           normalize_freevideo_quality,
                           REFERENCE_VIDEO_MODES, PIKA_LORA_FILENAMES, PIKA_STEPS, PIKA_SIGMAS,
                           PIKA_SIGMAS_TEXT, REF_PATCH_FILENAME, normalize_video_model, video_model_profiles)
@@ -211,6 +211,8 @@ def validate_runtime_inventory(compiled: CompiledRequest, inventory: dict[str, b
             raise RequestError(profile["error"] or "FreeVideo 尚未準備好。")
         if compiled.freevideo_preview_first and not profile["freevideo_preview_supported"]:
             raise RequestError(FREEVIDEO_PREVIEW_UNAVAILABLE)
+        if compiled.freevideo_quality == "fast" and not profile["freevideo_fast_supported"]:
+            raise RequestError(FREEVIDEO_FAST_UNAVAILABLE)
         resolve_video_vae(compiled, inventory)
         return
     if compiled.video_model == VIDEO_MODEL_FAST:
@@ -728,6 +730,8 @@ def compile_request(payload: dict[str, Any]) -> CompiledRequest:
     alias_names = {_clean_text(item.get("alias")): "" for item in ((payload.get("references") or []) if reference_mode else []) if _clean_text(item.get("alias"))}
     if language_warning(rewrite_aliases(user_directions, alias_names)) and not warnings:
         warnings.append("部分畫面描述仍為中文；官方 H3 格式建議使用英文描述，對白與畫面文字會保留原文。")
+    if video_model == VIDEO_MODEL_FREEVIDEO and freevideo_quality == "fast":
+        warnings.append("FreeVideo Fast 使用兩步 pi-H3 像素輸出 adapter，套用於 VDN 為作者標示的實驗用途；高動態細節可能閃爍，不提供先看預覽與接續精修。")
 
     first_image = _clean_text(payload.get("first_image_asset_id")) or None
     last_image = _clean_text(payload.get("last_image_asset_id")) or None
@@ -1283,7 +1287,7 @@ def _build_freevideo_workflow(
         **recipe, "force_regenerate": True, "preview": compiled.freevideo_preview_first,
     }
     if compiled.freevideo_preview_first:
-        # v0.6.2 uses the quick 2x plan for both stages even in Medium.
+        # Both stages of Studio's preview recipe use the quick 2x plan.
         generate_inputs["upscale_factor"] = "2"
     workflow: dict[str, Any] = {}
     if rows:

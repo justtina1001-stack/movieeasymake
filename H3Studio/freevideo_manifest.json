@@ -1,25 +1,34 @@
 {
   "schema_version": 1,
-  "version": "2026.11.19-freevideo-1",
+  "version": "2026.12.09-freevideo-1",
   "source_url": "https://github.com/FlashML-org/FreeVideo.git",
-  "source_revision": "271441aee3a5b092d2c8c9222701fa225510bad1",
-  "source_tag": "v0.6.2",
-  "release": "v0.6.2",
+  "source_revision": "a315f0f9aaa8948fb0d2b1d35d4d57d990d2233a",
+  "source_tag": "v0.6.25",
+  "release": "v0.6.25",
   "revision_files": {
-    "__init__.py": "76dbe46747ce0221b3a355a179351ef6d742647dc2df2d61c728b2f697211272",
-    "freevideo_engine/comfy_nodes.py": "8dc8e930e6bf24e79422b0b2a684046d5833a0f1e91c4e08038b0ff2d0f39363",
-    "freevideo_engine/comfy_bridge.py": "a298b23dbe2b7f2f343fa8792ff5c4d6a9cdda60813192e9ce0209f40f2218c0",
-    "freevideo_engine/release_notes.json": "684ef6ee34ef121095334e8a5c45da304c6fff4b1491c908dda9809fcecc9808"
+    "__init__.py": "c15c35b8cba5be358146f2bc94f1707b6ad07c02dc5bdbcc60780ddc81ea3cdc",
+    "freevideo_engine/comfy_nodes.py": "3e9b6440b5bf3dd09162fedf55a6f75bcaf6b6772eaf0c78525195663d0a4bf1",
+    "freevideo_engine/comfy_bridge.py": "ca1e8e090f7816ab09bb2f8f8c8b6fca2a35b83201256611a1d2f026c3693a32",
+    "freevideo_engine/release_notes.json": "a9bb84f5258d47fb29f7bb3abf432fbfb77cd7b7cb90ad6b114c40bd9e91af99"
   },
   "previous_release": {
-    "source_revision": "5fe4c02a529612927275a2e9f95e6b3203359133",
-    "release": "v0.5.0 plus upstream fixes",
+    "source_revision": "271441aee3a5b092d2c8c9222701fa225510bad1",
+    "release": "v0.6.2",
     "revision_files": {
-      "__init__.py": "5305782da4771ec7119e49d8b3e3f06a86b2ddc2d8b33c907f1a37becd144a34",
-      "freevideo_engine/comfy_nodes.py": "5746a2ed931a7cbfb9f2a8f9a453a4e869b968eb7398661e833e9be9f5e25564",
-      "freevideo_engine/comfy_bridge.py": "48cfa38da3d6d12f4d895393c716e4cd28945016e20fdfef48a8d5d96e231cd7",
-      "freevideo_engine/release_notes.json": "1e777b18ae3ce90fe584f26f1de924c2a415f776bb883ba5e5c4ec162f8d5c95"
-    }
+      "__init__.py": "76dbe46747ce0221b3a355a179351ef6d742647dc2df2d61c728b2f697211272",
+      "freevideo_engine/comfy_nodes.py": "8dc8e930e6bf24e79422b0b2a684046d5833a0f1e91c4e08038b0ff2d0f39363",
+      "freevideo_engine/comfy_bridge.py": "a298b23dbe2b7f2f343fa8792ff5c4d6a9cdda60813192e9ce0209f40f2218c0",
+      "freevideo_engine/release_notes.json": "684ef6ee34ef121095334e8a5c45da304c6fff4b1491c908dda9809fcecc9808"
+    },
+    "source_files": {
+      "freevideo_engine/dependencies.json": "0296096569132d7b29dd7c4e86263b775e549e56aa0deb9162f8b423d52f00fc",
+      "freevideo_engine/prepared_models.json": "0d667ed93152414afe9e4bab41e05097b783eaab466ab5dd2193ac655d948438",
+      "freevideo_engine/model_files.json": "3169881362ed7b3dff3f842af1b534edd5fda8e2b86245dff66ad5176edd627b",
+      "freevideo_engine/bootstrap_versions.json": "5f165fee377fa0827bb7223bacb59d2f0e7a7cc3461b06ea273cb6578d6d1f1b",
+      "constraints/windows-unified.txt": "89145170b03593b0f60545e6352f42c2bb6dae7ff9146caa9df5d1e0ae42cd12",
+      "freevideo_engine/torch_downloads.json": "c24d762cb086043271003244e0f3a37f8021cafa86978026233ca9d5908b63a8"
+    },
+    "preview_compatible": true
   },
   "node_directory": "FreeVideo",
   "minimum_python": "3.12",
@@ -32,10 +41,34 @@
   "license_url": "https://huggingface.co/OpenVDN/vdn-minimax-h3/blob/main/LICENSE",
   "source_files": {
     "freevideo_engine/dependencies.json": "0296096569132d7b29dd7c4e86263b775e549e56aa0deb9162f8b423d52f00fc",
-    "freevideo_engine/prepared_models.json": "0d667ed93152414afe9e4bab41e05097b783eaab466ab5dd2193ac655d948438",
+    "freevideo_engine/prepared_models.json": "2b195d040daa0cee970521e33026bb9ac23d6e3f1aa6ddf20e07508595268852",
     "freevideo_engine/model_files.json": "3169881362ed7b3dff3f842af1b534edd5fda8e2b86245dff66ad5176edd627b",
-    "freevideo_engine/bootstrap_versions.json": "5f165fee377fa0827bb7223bacb59d2f0e7a7cc3461b06ea273cb6578d6d1f1b",
+    "freevideo_engine/bootstrap_versions.json": "fe7e66b19d909832c94baff1a3264bee6f7c516d83816cbc47e7bdfccad6d480",
     "constraints/windows-unified.txt": "89145170b03593b0f60545e6352f42c2bb6dae7ff9146caa9df5d1e0ae42cd12",
-    "freevideo_engine/torch_downloads.json": "c24d762cb086043271003244e0f3a37f8021cafa86978026233ca9d5908b63a8"
-  }
+    "freevideo_engine/torch_downloads.json": "c24d762cb086043271003244e0f3a37f8021cafa86978026233ca9d5908b63a8",
+    "freevideo_engine/fast_pack.json": "df73f4cf72f71cd98cb3ffc0cd64d5c740c537bbdb6ddace6d284e16ae34b7c7",
+    "freevideo_engine/fast_tier.py": "bdbe4a996b0c1bf720a047852655958281347681d529492fe58d990dee2509a6",
+    "freevideo_engine/fast_pack.py": "339c4b4d86bc3b461b770d4a9de0cf8040ab9c33ee457747ce7824a709931990"
+  },
+  "legacy_releases": [
+    {
+      "source_revision": "5fe4c02a529612927275a2e9f95e6b3203359133",
+      "release": "v0.5.0 plus upstream fixes",
+      "revision_files": {
+        "__init__.py": "5305782da4771ec7119e49d8b3e3f06a86b2ddc2d8b33c907f1a37becd144a34",
+        "freevideo_engine/comfy_nodes.py": "5746a2ed931a7cbfb9f2a8f9a453a4e869b968eb7398661e833e9be9f5e25564",
+        "freevideo_engine/comfy_bridge.py": "48cfa38da3d6d12f4d895393c716e4cd28945016e20fdfef48a8d5d96e231cd7",
+        "freevideo_engine/release_notes.json": "1e777b18ae3ce90fe584f26f1de924c2a415f776bb883ba5e5c4ec162f8d5c95"
+      },
+      "source_files": {
+        "freevideo_engine/dependencies.json": "0296096569132d7b29dd7c4e86263b775e549e56aa0deb9162f8b423d52f00fc",
+        "freevideo_engine/prepared_models.json": "0d667ed93152414afe9e4bab41e05097b783eaab466ab5dd2193ac655d948438",
+        "freevideo_engine/model_files.json": "3169881362ed7b3dff3f842af1b534edd5fda8e2b86245dff66ad5176edd627b",
+        "freevideo_engine/bootstrap_versions.json": "5f165fee377fa0827bb7223bacb59d2f0e7a7cc3461b06ea273cb6578d6d1f1b",
+        "constraints/windows-unified.txt": "89145170b03593b0f60545e6352f42c2bb6dae7ff9146caa9df5d1e0ae42cd12",
+        "freevideo_engine/torch_downloads.json": "c24d762cb086043271003244e0f3a37f8021cafa86978026233ca9d5908b63a8"
+      },
+      "preview_compatible": false
+    }
+  ]
 }

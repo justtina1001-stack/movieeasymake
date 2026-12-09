@@ -1,25 +1,27 @@
 {
   "schema_version": 1,
-  "version": "2026.11.02-1",
-  "published_at": "2026-11-02",
+  "version": "2026.12.09-1",
+  "published_at": "2026-12-09",
   "channel": "stable",
-  "title": "Pika H3 Flex、Ref Patch 與新版影片 LoRA",
-  "summary": "新增 Pika H3 Flex 六步專用流程、FL2VA + Ref Patch 實驗參考路徑、四個新版 Turbo 與角色／動作 LoRA。保留原版 H3、FastH3、舊 Turbo 及既有 VAE；新選項仍需生成前確認稿件。",
+  "title": "H3-Optimizations 0.4.0 與影片模型套件",
+  "summary": "更新 H3 省顯存與稀疏注意力節點至 0.4.0，並保留 Pika H3 Flex、FL2VA + Ref Patch、既有 Turbo 及角色／動作 LoRA。沿用現有模型權重及工作流。",
   "minimum_vram_gb": 12,
   "recommended_vram_gb": 16,
   "changes": [
+    "H3-Optimizations 0.4.0 提供新版 H3／H3 Image 相容性及 INT8 注意力最佳化，稀疏注意力預設採每個 attention head 的獨立保留預算；輸出品質及速度仍依模型與設定而異",
     "Pika H3 Flex 提供 FL2VA／Ref2VA 兩份 adapter，使用專用六步 LCM 與固定 Sigma；不疊加 FastH3 或其他加速設定",
     "FL2VA + Ref Patch 提供獨立實驗參考模式，固定 patch 權重及自訂節點版本；不覆寫原 Ref2VA",
     "新增 FL2VA Turbo 4-step v1.3、8-step v1.1，以及 Ref2VA 4-step v1.0、8-step v1.1；保留舊版以利對照",
     "新增 Character Swap v1.5（來源影片角色替換）與 Motion Repair V2（動作連續性），不預設套用或承諾改善所有臉部",
     "保留 H3／FastH3、既有自訂 LoRA、INT8／FP16 VAE 與所有歷史配方",
-    "新安裝需相容 ComfyUI 0.42.0 與配套依賴；此次模型更新不會自行升級既有引擎核心"
+    "新安裝固定 ComfyUI 0.47.0 與配套依賴；H3-Optimizations 0.4.0 至少需要 0.40.0。模型更新不會自行升級既有引擎核心"
   ],
   "custom_nodes": [
     {
       "repo_url": "https://github.com/Zironic/H3-Optimizations.git",
-      "revision": "52b5f1e2345c2d06b9c7457131dbada2872ae7d2",
-      "target": "H3-Optimizations"
+      "revision": "c86419305a4563b54aa988722ef7c0dcb465a385",
+      "target": "H3-Optimizations",
+      "minimum_comfyui_version": "0.40.0"
     },
     {
       "repo_url": "https://github.com/lihaoyun6/ComfyUI-MiniMaxH3_Ref-Patch.git",

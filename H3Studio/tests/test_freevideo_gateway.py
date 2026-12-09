@@ -22,6 +22,8 @@ class FreeVideoGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.setup_behavior = "normal"
         self.websocket_events = []
         self.preview_api = False
+        self.fast_pack_state = {"published": True, "present": False}
+        self.fast_capability_state = {"fast_mode": {"listed": True}}
         self.histories = {}
         self.view_calls = []
 
@@ -38,6 +40,12 @@ class FreeVideoGatewayTests(unittest.IsolatedAsyncioTestCase):
         async def private(request):
             self.private_calls.append(request.path)
             return web.json_response(self.setup_state)
+
+        async def fast_pack(request):
+            return web.json_response(self.fast_pack_state)
+
+        async def fast_capabilities(request):
+            return web.json_response(self.fast_capability_state)
 
         async def prompt(request):
             self.forwarded.append(await request.json())
@@ -76,6 +84,8 @@ class FreeVideoGatewayTests(unittest.IsolatedAsyncioTestCase):
         upstream = web.Application()
         upstream.router.add_get("/freevideo/setup", setup)
         upstream.router.add_get("/freevideo/launcher/models", preview_api)
+        upstream.router.add_get("/freevideo/fast-pack", fast_pack)
+        upstream.router.add_get("/freevideo/capabilities", fast_capabilities)
         upstream.router.add_get("/private", private)
         upstream.router.add_post("/prompt", prompt)
         upstream.router.add_get("/history/{prompt_id}", history)
@@ -153,6 +163,17 @@ class FreeVideoGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.setup_state = state
             async with self.session.get(f"{self.gateway_url}/freevideo/setup", headers=self.headers()) as response:
                 self.assertEqual(await response.json(), {"ready": False})
+
+    async def test_fast_readiness_needs_compatible_engine_and_keeps_private_metadata_host_only(self):
+        self.fast_pack_state.update(present=True, private_path="E:/private/adapter")
+        async with self.session.get(f"{self.gateway_url}/freevideo/setup", headers=self.headers()) as response:
+            self.assertEqual(await response.json(), {"ready": True, "fast_supported": True})
+        self.fast_capability_state = {"fast_mode": {"listed": False, "unlisted_reason": "engine"}}
+        async with self.session.get(f"{self.gateway_url}/freevideo/setup", headers=self.headers()) as response:
+            self.assertEqual(await response.json(), {"ready": True})
+        async with self.session.post(f"{self.gateway_url}/freevideo/fast-pack",
+                                     headers=self.headers(), json={"action": "install"}) as response:
+            self.assertIn(response.status, {404, 405})
 
     async def test_unavailable_malformed_and_redirected_setup_never_discloses_or_claims_ready(self):
         for behavior in ("redirect", "invalid", "error"):

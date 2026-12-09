@@ -31,8 +31,8 @@ from comfy_client import ComfyClient, ComfyExecutionError, ComfyJobMissingError
 from engine_prompt_presence import EnginePromptPresenceGuard
 from video_generation_errors import video_generation_error_fields
 from domain import CompiledRequest, RequestError, build_workflow, compile_request, compute_dimensions, required_asset_ids, TURBO_LORA_CANDIDATES, IMAGE_ONLY_LORA_FILENAMES, validate_runtime_inventory, resolve_video_vae
-from video_models import (DMAD_H3_UNSUPPORTED_MODE, FREEVIDEO_PREVIEW_UNAVAILABLE,
-                          VIDEO_MODEL_DMAD, VIDEO_MODEL_H3, VIDEO_MODEL_LORAS, video_model_profiles)
+from video_models import (DMAD_H3_UNSUPPORTED_MODE, FREEVIDEO_PREVIEW_UNAVAILABLE, FREEVIDEO_FAST_UNAVAILABLE,
+                          VIDEO_MODEL_DMAD, VIDEO_MODEL_FREEVIDEO, VIDEO_MODEL_H3, VIDEO_MODEL_LORAS, video_model_profiles)
 from freevideo_preview_output import freevideo_staged_output, freevideo_staged_path
 from h3_media import prepare_media_payload, normalized_reference_video, reference_video_ids
 from h3_prompt_translation import H3PromptTranslator, original_h3_payload, prepare_h3_payload
@@ -2595,12 +2595,14 @@ def create_app() -> web.Application:
         return await prepare_h3_payload(app, prepared)
 
     async def verify_video_recipe(compiled: CompiledRequest) -> None:
-        if not compiled.freevideo_preview_first and compiled.video_model != VIDEO_MODEL_DMAD:
+        fast = compiled.video_model == VIDEO_MODEL_FREEVIDEO and compiled.freevideo_quality == "fast"
+        if not compiled.freevideo_preview_first and compiled.video_model != VIDEO_MODEL_DMAD and not fast:
             return
         try:
             inventory = await comfy.model_inventory()
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError, RuntimeError, ValueError) as error:
             message = (FREEVIDEO_PREVIEW_UNAVAILABLE if compiled.freevideo_preview_first
+                       else FREEVIDEO_FAST_UNAVAILABLE if fast
                        else "目前無法確認運算引擎是否已準備好 DMAD H3，請檢查連線後重試。")
             raise RequestError(message) from error
         validate_runtime_inventory(compiled, inventory)

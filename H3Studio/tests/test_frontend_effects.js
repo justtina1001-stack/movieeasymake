@@ -9,7 +9,7 @@ function response(data, status = 200) { return {ok:status>=200&&status<300,statu
 function deferred() { let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return {promise,resolve,reject}; }
 function modelStatus(ready=true) {return {ready,import_ready:true,models:[{id:'h3',ready,error:ready?null:'原版模型尚未就緒'},{id:'fasth3_omni_nvfp4',ready:true},{id:'pika_h3_flex',ready:true}]};}
 function packet(spec,extra={}) {return {spec:{...spec,version:'test',frame_count:Math.round(spec.duration*spec.fps)},prompt:'integrated_multimodal_description: [Shot 1] Violet flame on a clean black background.\noverall_soundscape: N/A\nnon_diegetic_music: N/A',generation:{duration:5.166666666666667,width:640,height:640,video_model:spec.video_model,seed:spec.seed},review_receipt:'receipt',review_expires_at:'2099-01-01T00:00:00Z',warnings:[],...extra};}
-async function fixture({draft=null,status=modelStatus(),jobs=[],handler=null}={}) {
+async function fixture({draft=null,status=modelStatus(),jobs=[],handler=null,waitForReady=true,confirm=()=>false}={}) {
   const elements = new Map(), stored = new Map(), calls=[], timeouts=new Map(), intervals=[],documentEvents=new Map(),windowEvents=new Map();
   let serial=0,override=handler,statusData=status,jobsData=jobs;
   class Element {
@@ -22,7 +22,7 @@ async function fixture({draft=null,status=modelStatus(),jobs=[],handler=null}={}
   const el=id=>{assert.ok(elements.has(id),`HTML contains ${id}`);return elements.get(id);};
   if(draft)stored.set(DRAFT_KEY,JSON.stringify(draft));
   const doc={hidden:false,getElementById:el,addEventListener:(name,fn)=>documentEvents.set(name,fn)};
-  const win={addEventListener:(name,fn)=>windowEvents.set(name,fn)};
+  const win={addEventListener:(name,fn)=>windowEvents.set(name,fn),confirm};
   const ui=install({document:doc,window:win,storage:{getItem:key=>stored.get(key)||null,setItem:(key,value)=>stored.set(key,value)},
     setTimeout(fn,ms){const id=++serial;timeouts.set(id,{fn,ms});return id;},clearTimeout:id=>timeouts.delete(id),setInterval:(fn,ms)=>intervals.push({fn,ms}),
     async fetch(url,options={}){
@@ -30,14 +30,14 @@ async function fixture({draft=null,status=modelStatus(),jobs=[],handler=null}={}
       if(override){const value=await override(url,options);if(value!==undefined)return value;}
       if(url==='/api/effects/catalog')return response({items:[]});
       if(url==='/api/effects/status')return response(statusData);
-      if(url==='/api/effects/jobs'&&!options.method)return response({items:jobsData});
+      if(url==='/api/effects/jobs'&&!options.method)return response({items:jobsData,delete_supported:true});
       if(url==='/api/effects/preview')return response(packet(JSON.parse(options.body)));
       if(url==='/api/effects/jobs')return response({id:a,name:'特效測試'},202);
       if(url==='/api/assets')return response({id:b,name:'新來源.mp4'});
       if(url.includes('/retry')||url.includes('/cancel'))return response({id:a});
       throw new Error(`Unexpected request ${url}`);
     }});
-  await ui.ready;
+  if(waitForReady)await ui.ready;
   const fire=async(id,event='input',extra={})=>el(id).listeners[event]?.({preventDefault(){},target:el(id),...extra});
   return {ui,el,calls,stored,doc,documentEvents,windowEvents,intervals,timeouts,fire,setHandler:value=>override=value,setStatus:value=>statusData=value,setJobs:value=>jobsData=value};
 }
@@ -48,6 +48,119 @@ test('effects opens without submitting work and restores only its dedicated draf
   assert.equal(f.el('effectName').value,'原稿');assert.equal(f.el('effectPrompt').value,'紫色火焰');assert.equal(f.el('effectSeed').value,'723');
   assert.equal(f.ui.state.assets.video.id,b);assert.equal(f.el('effectVideoModel').value,'pika_h3_flex');
   assert.ok(f.calls.every(call=>!call.options.method));assert.equal(f.stored.size,1);
+});
+
+test('the footer explains startup until the selected model recovers',async()=>{
+  const f=await fixture({status:{...modelStatus(false),starting:true,original_prompt_preview_supported:true}});
+  assert.equal(f.el('previewEffect').disabled,true);
+  assert.equal(f.el('previewEffectOriginal').disabled,true);
+  assert.match(f.el('effectValidation').textContent,/引擎正在啟動/);
+  f.setStatus({...modelStatus(),original_prompt_preview_supported:true});
+  await f.ui.checkStatus();
+  assert.equal(f.el('previewEffect').disabled,false);
+  assert.equal(f.el('previewEffectOriginal').disabled,false);
+  assert.equal(f.el('effectValidation').textContent,'');
+  assert.ok(f.calls.every(call=>!call.options.method));
+});
+
+test('during engine startup the reviewed manuscript stays open until confirmation becomes available',async()=>{
+  const flags={preview_while_starting_supported:true,original_prompt_preview_supported:true};
+  const draft={spec:{...defaults,prompt:'保留這份原稿'},assets:{}};
+  const f=await fixture({draft,status:{...modelStatus(false),...flags,starting:true}});
+  assert.equal(f.el('previewEffect').disabled,false);
+  assert.equal(f.el('previewEffectOriginal').disabled,false);
+  assert.match(f.el('effectValidation').textContent,/引擎正在啟動。可先檢查稿件/);
+  await f.ui.prepareReview();
+  const reviewed=f.ui.state.preview;
+  assert.equal(f.el('effectReview').open,true);
+  assert.equal(f.el('confirmEffect').disabled,true);
+  assert.match(f.el('effectReviewConnection').textContent,/模型就緒後即可加入工作/);
+  await f.ui.confirmReview();
+  await f.ui.checkStatus();
+  assert.equal(f.calls.filter(call=>call.url==='/api/effects/jobs'&&call.options.method==='POST').length,0);
+  f.setStatus({...modelStatus(),...flags,starting:false});
+  f.intervals.find(timer=>timer.ms===3000).fn();
+  await f.ui.checkStatus();
+  assert.equal(f.el('confirmEffect').disabled,false);
+  assert.equal(f.el('effectReviewConnection').textContent,'');
+  assert.equal(f.ui.state.preview,reviewed);
+  await f.ui.confirmReview();
+  const post=f.calls.find(call=>call.url==='/api/effects/jobs'&&call.options.method==='POST');
+  assert.equal(JSON.parse(post.options.body).review_receipt,reviewed.review_receipt);
+});
+
+test('the catalog enables original preview before the engine status request can finish',async()=>{
+  const pending=deferred(), flags={preview_while_starting_supported:true,original_prompt_preview_supported:true};
+  const f=await fixture({waitForReady:false,handler(url){
+    if(url==='/api/effects/catalog')return response({items:[],...flags});
+    if(url==='/api/effects/status')return pending.promise;
+  }});
+  try {
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(f.ui.state.status,null);
+    assert.equal(f.el('previewEffectOriginal').disabled,false);
+    await f.fire('previewEffectOriginal','click');
+    assert.equal(f.el('effectReview').open,true);
+    assert.equal(f.el('confirmEffect').disabled,true);
+    assert.equal(f.el('previewEffectOriginal').classes.has('hidden'),false);
+  } finally {
+    pending.resolve(response({...modelStatus(false),...flags,starting:true}));
+    await f.ui.ready;
+  }
+});
+
+test('a readiness race keeps the same review and requires an explicit retry',async()=>{
+  const flags={preview_while_starting_supported:true,original_prompt_preview_supported:true};
+  const f=await fixture({status:{...modelStatus(),...flags}});
+  await f.ui.prepareReview();
+  const reviewed=f.ui.state.preview;
+  f.setHandler((url,options)=>{
+    if(url==='/api/effects/jobs'&&options.method==='POST') {
+      f.setStatus({...modelStatus(false),...flags,starting:true});
+      return response({error:'影片引擎正在啟動。'},503);
+    }
+  });
+  await f.ui.confirmReview();
+  await f.ui.checkStatus();
+  assert.equal(f.ui.state.preview,reviewed);
+  assert.equal(f.el('effectReview').open,true);
+  assert.equal(f.el('confirmEffect').disabled,true);
+  f.setHandler(null);
+  f.setStatus({...modelStatus(),...flags});
+  await f.ui.checkStatus();
+  const submissions=()=>f.calls.filter(call=>call.url==='/api/effects/jobs'&&call.options.method==='POST');
+  assert.equal(submissions().length,1);
+  await f.ui.confirmReview();
+  assert.equal(submissions().length,2);
+  assert.equal(JSON.parse(submissions().at(-1).options.body).review_receipt,reviewed.review_receipt);
+});
+
+test('original review replaces a pending English review without submitting anything',async()=>{
+  const f=await fixture({status:{...modelStatus(),original_prompt_preview_supported:true}});
+  const english=deferred();
+  let englishSignal;
+  f.setHandler((url,options)=>{
+    if(url!=='/api/effects/preview')return;
+    const {use_original_prompt,...spec}=JSON.parse(options.body);
+    if(use_original_prompt===true)return response(packet(spec,{prompt:'保留原文的實際稿件',review_receipt:'original'}));
+    englishSignal=options.signal;
+    return english.promise;
+  });
+  const oldReview=f.ui.prepareReview();
+  assert.match(f.el('previewEffect').textContent,/整理英文/);
+  assert.equal(f.el('previewEffectOriginal').disabled,false);
+  await f.fire('previewEffectOriginal','click');
+  assert.equal(englishSignal.aborted,true);
+  assert.equal(f.el('effectReview').open,true);
+  assert.equal(f.el('effectReviewPrompt').textContent,'保留原文的實際稿件');
+  english.resolve(response(packet(defaults,{prompt:'延遲的英文稿件'})));
+  await oldReview;
+  assert.equal(f.el('effectReviewPrompt').textContent,'保留原文的實際稿件');
+  assert.equal(f.calls.some(call=>call.url==='/api/effects/jobs'&&call.options.method==='POST'),false);
+  await f.ui.confirmReview();
+  const submitted=JSON.parse(f.calls.find(call=>call.url==='/api/effects/jobs'&&call.options.method==='POST').options.body);
+  assert.equal(submitted.review_receipt,'original');
+  assert.equal(Object.hasOwn(submitted,'use_original_prompt'),false);
 });
 
 test('effects keeps FreeVideo quality through drafts and shows it only for generated sources',async()=>{
@@ -206,6 +319,69 @@ test('preview output links stay local and QA messages are escaped without claimi
   assert.match(markup,/loop src=/);assert.match(markup,/透明素材請下載 PNG 序列/);assert.match(markup,/\/api\/effects\/jobs\//);
 });
 
+test('only finished effects show delete, and cancelling confirmation sends no mutation',async()=>{
+  const states=['completed','needs_adjustment','failed','cancelled','interrupted','generating','checking'];
+  const jobs=states.map((status,index)=>({id:String(index+1).repeat(32),status,name:`特效 ${status}`}));
+  const prompts=[];
+  const f=await fixture({jobs,confirm:message=>{prompts.push(message);return false;}});
+  const html=f.el('effectJobs').innerHTML;
+  for(const job of jobs.slice(0,5)) assert.ok(html.includes(`data-delete-effect="${job.id}"`));
+  for(const job of jobs.slice(5)) assert.ok(!html.includes(`data-delete-effect="${job.id}"`));
+  const click=id=>f.fire('effectJobs','click',{target:{closest:()=>({dataset:{deleteEffect:id}})}});
+  await click(jobs[5].id);
+  await click(jobs[1].id);
+  assert.equal(prompts.length,1);
+  assert.match(prompts[0],/特效 needs_adjustment/);
+  assert.match(prompts[0],/原片副本、預覽和 PNG 序列會永久移除/);
+  assert.equal(f.calls.some(call=>call.options.method==='DELETE'),false);
+});
+
+test('legacy effect job lists keep existing actions without offering deletion',async()=>{
+  const jobs=[{id:a,status:'completed',name:'舊版特效'}];
+  const f=await fixture({jobs,confirm:()=>{throw new Error('Legacy server must not offer a confirmation');},
+    handler:url=>url==='/api/effects/jobs'?response({items:jobs}):undefined});
+  assert.match(f.el('effectJobs').innerHTML,/只重做後製/);
+  assert.doesNotMatch(f.el('effectJobs').innerHTML,/data-delete-effect/);
+  await f.fire('effectJobs','click',{target:{closest:()=>({dataset:{deleteEffect:a}})}});
+  assert.equal(f.calls.some(call=>call.options.method==='DELETE'),false);
+  f.setHandler(null);
+  await f.ui.loadJobs(true);
+  assert.match(f.el('effectJobs').innerHTML,/data-delete-effect/);
+});
+
+test('confirmed effect deletion targets one card and discards the older in-flight list',async()=>{
+  const jobs=[{id:a,status:'failed',name:'移除這筆'},{id:b,status:'completed',name:'保留這筆'}];
+  const f=await fixture({jobs,confirm:()=>true});
+  const oldList=deferred(), removal=deferred(), latestList=deferred();
+  let polls=0;
+  f.setHandler((url,options)=>url==='/api/effects/jobs'?(++polls===1?oldList.promise:latestList.promise):options.method==='DELETE'?removal.promise:undefined);
+  const stale=f.ui.loadJobs();
+  const click=id=>f.fire('effectJobs','click',{target:{closest:()=>({dataset:{deleteEffect:id}})}});
+  const pending=click(a);
+  await click(a);
+  assert.match(f.el('effectJobs').innerHTML,new RegExp(`data-delete-effect="${a}" disabled`));
+  assert.deepEqual(f.calls.filter(call=>call.options.method==='DELETE').map(call=>call.url),[`/api/effects/jobs/${a}`]);
+  removal.resolve(response({deleted:true,job_id:a,cleanup_pending:true}));
+  await new Promise(setImmediate);
+  assert.match(f.el('effectJobsMessage').textContent,/下次啟動 Studio/);
+  oldList.resolve(response({items:jobs,delete_supported:true}));
+  await new Promise(setImmediate);
+  assert.doesNotMatch(f.el('effectJobs').innerHTML,/移除這筆/);
+  latestList.resolve(response({items:[jobs[1]],delete_supported:true}));
+  await Promise.all([stale,pending]);
+  assert.match(f.el('effectJobs').innerHTML,/保留這筆/);
+  assert.match(f.el('effectJobsStatus').textContent,/共 1 筆工作/);
+});
+
+test('a deletion conflict keeps the card and reports the reason',async()=>{
+  const f=await fixture({jobs:[{id:a,status:'failed',name:'需要保留的工作'}],confirm:()=>true,
+    handler:(url,options)=>options.method==='DELETE'?response({error:'這筆工作正在處理。'},409):undefined});
+  await f.fire('effectJobs','click',{target:{closest:()=>({dataset:{deleteEffect:a}})}});
+  assert.match(f.el('effectJobsMessage').textContent,/這筆工作正在處理/);
+  assert.match(f.el('effectJobs').innerHTML,/需要保留的工作/);
+  assert.doesNotMatch(f.el('effectJobs').innerHTML,/data-delete-effect="[a-f0-9]+" disabled/);
+});
+
 test('GET deadlines include hung response bodies while mutation requests have no new short timeout',async()=>{
   const f=await fixture();
   // A native fetch rejects body reads on abort; the fixture mirrors that transport behavior.
@@ -276,6 +452,7 @@ test('only a successful explicit creation navigates to results after its history
   const title=f.el('effectResultsTitle');assert.equal(title.scrolls.length,0);await f.ui.loadJobs();await f.ui.jobAction(a,'retry');assert.equal(title.scrolls.length,0);
   await f.ui.prepareReview();f.setHandler((url,options)=>url==='/api/effects/jobs'&&options.method==='POST'?response({error:'建立失敗'},503):undefined);
   await f.ui.confirmReview();assert.equal(title.scrolls.length,0);assert.equal(f.el('effectReview').open,true);
+  await f.ui.checkStatus();
   const pending=deferred();f.setHandler((url,options)=>url==='/api/effects/jobs'&&!options.method?pending.promise:undefined);
   const creating=f.ui.confirmReview();await new Promise(setImmediate);assert.equal(title.scrolls.length,0,'wait for the resulting job list before moving the viewport');
   pending.resolve(response({items:[{...job,name:'剛建立的特效',status:'queued'}]}));await creating;

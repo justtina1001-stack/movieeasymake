@@ -169,6 +169,24 @@ class FreeVideoPreviewAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 409)
         self.comfy.run_prompt.assert_awaited_once()
 
+    async def test_fast_pack_loss_prevents_review_and_render(self):
+        raw = payload(freevideo_quality="fast", freevideo_preview_first=False)
+        response = await self.client.post("/api/compile", json=raw)
+        self.assertEqual(response.status, 400, await response.text())
+        self.assertIn("install-fast", (await response.json())["error"])
+        self.comfy.model_inventory.return_value = {**READY, "freevideo_fast_supported": True}
+        response = await self.client.post("/api/compile", json=raw)
+        self.assertEqual(response.status, 200, await response.text())
+        reviewed = await response.json()
+        self.assertEqual(reviewed["freevideo_quality"], "fast")
+        self.assertEqual(reviewed["steps"], 2)
+        self.comfy.model_inventory.return_value = READY
+        response = await self.client.post("/api/render", json={**reviewed["prepared_payload"],
+                                                               "review_receipt": reviewed["review_receipt"]})
+        self.assertEqual(response.status, 400, await response.text())
+        self.assertFalse(self.jobs.jobs)
+        self.comfy.run_prompt.assert_not_awaited()
+
     async def test_confirmed_engine_failure_keeps_preview_available(self):
         _, preview = await self.create_preview(payload(export_frames=True, retime_duration=2))
         self.assertNotIn("frame_sequence", preview)

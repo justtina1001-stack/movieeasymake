@@ -17,6 +17,7 @@ FIXED_RECIPE_MODELS = (VIDEO_MODEL_FAST, VIDEO_MODEL_PIKA, VIDEO_MODEL_REF_PATCH
 # FreeVideo tiers. Weight placement is managed by its
 # isolated worker; none of the native-H3 sampling or VAE patches are layered on.
 FREEVIDEO_QUALITY_RECIPES = {
+    "fast": {"two_pass": False, "base_steps": 2, "refine_steps": 3, "step_cache": "none", "upscale_factor": "2", "fast_mode": "fast2"},
     "light": {"two_pass": True, "base_steps": 8, "refine_steps": 3, "step_cache": "none", "upscale_factor": "2"},
     "medium": {"two_pass": True, "base_steps": 8, "refine_steps": 3, "step_cache": "none", "upscale_factor": "1.5"},
     "high": {"two_pass": False, "base_steps": 16, "refine_steps": 3, "step_cache": "easycache-av", "upscale_factor": "2"},
@@ -27,6 +28,7 @@ FREEVIDEO_QUALITIES = tuple(FREEVIDEO_QUALITY_RECIPES)
 FREEVIDEO_PREVIEW_MODES = ("t2v", "fl2va", "r2v")
 FREEVIDEO_PREVIEW_QUALITIES = tuple(name for name, recipe in FREEVIDEO_QUALITY_RECIPES.items() if recipe["two_pass"])
 FREEVIDEO_PREVIEW_UNAVAILABLE = "這個運算引擎尚未準備好 FreeVideo 預覽與精修；請確認 GPU 主機已載入相容版本。"
+FREEVIDEO_FAST_UNAVAILABLE = "FreeVideo Fast 極速檔尚未就緒；請在 GPU 主機升級至 v0.6.25，並執行 setup_freevideo.bat --install-fast。"
 PIKA_LORA_FILENAMES = {
     "fl2va": "pika_h3_flex_fl2va_v1_bf16.safetensors",
     "ref2va": "pika_h3_flex_ref2va_v1_bf16.safetensors",
@@ -83,7 +85,7 @@ def normalize_freevideo_quality(value):
     if value is None or value == "":
         return "medium"
     if not isinstance(value, str) or value not in FREEVIDEO_QUALITY_RECIPES:
-        raise ValueError("FreeVideo 品質必須是 light、medium、high 或 max。")
+        raise ValueError("FreeVideo 品質必須是 fast、light、medium、high 或 max。")
     return value
 
 
@@ -237,6 +239,11 @@ def freevideo_preview_node_support(schemas):
         return False
 
 
+def freevideo_fast_node_support(schemas):
+    return (freevideo_node_support(schemas)
+            and "fast2" in input_choices(schemas["FreeVideoGenerate"], "fast_mode"))
+
+
 def video_model_profiles(inventory):
     inventory = inventory if isinstance(inventory, dict) else {}
     shared = bool(inventory.get("text_encoder") and inventory.get("audio_vae") and inventory.get("video_vae"))
@@ -297,7 +304,10 @@ def video_model_profiles(inventory):
          "modes": list(VIDEO_MODES), "mode_ready": {mode: freevideo_error is None for mode in VIDEO_MODES},
          "error": freevideo_error, "fixed_steps": None, "freevideo_quality_supported": True,
          "freevideo_preview_supported": freevideo_error is None and inventory.get("freevideo_preview_supported") is True,
-         "freevideo_quality_modes": list(FREEVIDEO_QUALITY_RECIPES), "quality_modes_supported": False,
+         "freevideo_fast_supported": freevideo_error is None and inventory.get("freevideo_fast_supported") is True,
+         "freevideo_quality_modes": [quality for quality in FREEVIDEO_QUALITY_RECIPES
+                                     if quality != "fast" or inventory.get("freevideo_fast_supported") is True],
+         "quality_modes_supported": False,
          "custom_loras_supported": False, "memory_optimization_supported": False,
          "video_vae_supported": False, "storyboard_image_guides_supported": False,
          "reference_warning": FREEVIDEO_REFERENCE_WARNING, "license_url": FASTH3_LICENSE_URL},

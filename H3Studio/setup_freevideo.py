@@ -20,7 +20,7 @@ import time
 from urllib.parse import urlsplit
 import urllib.request
 
-from freevideo_runtime import read_manifest, file_sha256, freevideo_runtime_status, verify_source_files
+from freevideo_runtime import read_manifest, file_sha256, freevideo_runtime_status, pinned_release, verify_source_files
 from settings import SettingsStore
 from studio_startup import _try_lock
 
@@ -149,8 +149,8 @@ def upgrade_locked(engine, root, node, upgrades, manifest, source_dir, engine_ur
     if old["source_revision"] == manifest["source_revision"]:
         ensure_source(engine, manifest)
         return old
-    prior = manifest["previous_release"]["source_revision"]
-    if (old["source_revision"] != prior or not (node / ".git").is_dir()
+    prior = old["source_revision"]
+    if (not pinned_release(manifest, prior) or not (node / ".git").is_dir()
             or git_output(node, "rev-parse", "HEAD") != prior
             or git_output(node, "status", "--porcelain", "--untracked-files=no")):
         raise RuntimeError("The existing FreeVideo checkout differs from the supported prior release.")
@@ -305,6 +305,37 @@ def install(engine: Path, root: Path, *, source_dir=None, plan=False, probe_gate
     return {**receipt, **status}
 
 
+def install_fast_pack(engine: Path, root: Path, *, runner=run) -> dict:
+    """Download the optional Fast adapter through the pinned upstream verifier."""
+    if platform.system() != "Windows":
+        raise RuntimeError("This validated installer currently supports the local Windows NVIDIA GPU host.")
+    engine, root = validate_layout(engine, root)
+    manifest = read_manifest()
+    status = freevideo_runtime_status(engine)
+    if (not status["ready"] or not status.get("fast_compatible")
+            or status.get("root") != str(root)):
+        raise RuntimeError("Upgrade the verified FreeVideo runtime before installing its optional Fast quality pack.")
+    node = ensure_source(engine, manifest)
+    machine = json.loads((root / "machine.json").read_text(encoding="utf-8"))
+    # The official downloader checks every file against the SHA-256-pinned
+    # catalog; keep it in the existing private model root and environment.
+    script = """import sys
+from pathlib import Path
+from freevideo_engine import fast_pack
+model = Path(sys.argv[1])
+root = Path(sys.argv[2])
+fast_pack.install(model, progress=lambda value: print(value, flush=True), engine_root=root)
+if not fast_pack.present(model):
+    raise RuntimeError("Fast pack verification did not finish")
+"""
+    env = dict(os.environ, FREEVIDEO_HOME=str(root), PYTHONPATH=str(node),
+               PYTHONUNBUFFERED="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8", NO_COLOR="1")
+    for name in ("VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONHOME"):
+        env.pop(name, None)
+    runner([machine["python"], "-X", "utf8", "-u", "-c", script, machine["model_root"], str(root)], cwd=node, env=env)
+    return {**status, "fast_pack_ready": True}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine-dir", type=Path)
@@ -313,6 +344,7 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--plan", action="store_true", help="Only prepare the source and print the official install preflight.")
     mode.add_argument("--upgrade", action="store_true", help="Upgrade the verified previous release with the engine stopped.")
+    mode.add_argument("--install-fast", action="store_true", help="Download and verify the optional Fast quality pack.")
     parser.add_argument("--probe-gate", type=Path, help="Wait for this coordination file before the final GPU kernel probes.")
     args = parser.parse_args(argv)
     app = Path(__file__).resolve().parent
@@ -326,6 +358,8 @@ def main(argv=None):
     root = args.runtime_dir or app / "data/freevideo_runtime"
     if args.upgrade:
         result = upgrade(engine, root, source_dir=args.source_dir, engine_url=settings.current.local_base_url)
+    elif args.install_fast:
+        result = install_fast_pack(engine, root)
     else:
         result = install(engine, root, source_dir=args.source_dir, plan=args.plan, probe_gate=args.probe_gate)
     print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)

@@ -30,6 +30,31 @@ def _safe_relative_path(value: Any) -> Path:
     return path
 
 
+def _version_parts(value: str) -> tuple[int, int, int] | None:
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:[-+].*)?", value)
+    if not match:
+        return None
+    return tuple(map(int, match.groups()))
+
+
+def check_custom_node_compatibility(engine: Path, nodes: list[dict[str, Any]]) -> None:
+    """Check pinned custom-node engine floors before changing any checkout."""
+    required = [(item["target"], item["minimum_comfyui_version"])
+                for item in nodes if item.get("minimum_comfyui_version")]
+    if not required:
+        return
+    from setup_flux3_image import engine_version
+
+    try:
+        actual = engine_version(engine)
+    except RuntimeError as error:
+        raise ModelUpdateError("無法確認本機 ComfyUI 版本，請先更新引擎再安裝加速節點。") from error
+    actual_parts = _version_parts(actual)
+    for name, minimum in required:
+        if actual_parts is None or actual_parts < _version_parts(minimum):
+            raise ModelUpdateError(f"{name} 需要 ComfyUI {minimum} 以上版本（目前為 {actual}）；請先更新引擎。")
+
+
 def load_model_manifest(path: Path) -> dict[str, Any]:
     try:
         manifest = json.loads(path.read_text(encoding="utf-8"))
@@ -72,7 +97,13 @@ def load_model_manifest(path: Path) -> dict[str, Any]:
             raise ModelUpdateError("自訂節點包含不安全的來源或安裝路徑。")
         if not re.fullmatch(r"[a-f0-9]{40}", revision):
             raise ModelUpdateError("自訂節點缺少固定的 Git 提交版本。")
-        custom_nodes.append({"repo_url": repo_url, "revision": revision, "target": target.as_posix()})
+        node = {"repo_url": repo_url, "revision": revision, "target": target.as_posix()}
+        minimum = item.get("minimum_comfyui_version")
+        if minimum is not None:
+            if not isinstance(minimum, str) or not re.fullmatch(r"\d+\.\d+\.\d+", minimum):
+                raise ModelUpdateError("自訂節點包含無效的最低 ComfyUI 版本。")
+            node["minimum_comfyui_version"] = minimum
+        custom_nodes.append(node)
     result = dict(manifest)
     result["files"] = normalized
     result["custom_nodes"] = custom_nodes
@@ -142,6 +173,11 @@ class ModelUpdateManager:
         manifest = load_model_manifest(self.manifest_path)
         preferences = self._preferences()
         target, unavailable_reason = self._model_target()
+        if target:
+            try:
+                check_custom_node_compatibility(target, manifest["custom_nodes"])
+            except ModelUpdateError as error:
+                target, unavailable_reason = None, str(error)
         files: list[dict[str, Any]] = []
         missing_bytes = 0
         custom_nodes: list[dict[str, Any]] = []

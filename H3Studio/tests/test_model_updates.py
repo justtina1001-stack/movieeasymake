@@ -5,8 +5,10 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch, call
 
 from model_updates import ModelUpdateError, ModelUpdateManager, load_model_manifest
+from model_update_worker import install_custom_node
 
 
 TEST_TMP_ROOT = Path(__file__).resolve().parents[1] / "data" / "test-model-updates"
@@ -135,6 +137,53 @@ class ModelUpdateTests(unittest.TestCase):
             }), encoding="utf-8")
             with self.assertRaises(ModelUpdateError):
                 load_model_manifest(path)
+
+    def acceleration_manifest(self, manager):
+        node = next(item for item in load_model_manifest(Path(__file__).resolve().parents[1] / "model_manifest.json")["custom_nodes"]
+                    if item["target"] == "H3-Optimizations")
+        manifest = json.loads(manager.manifest_path.read_text(encoding="utf-8"))
+        manifest["custom_nodes"] = [node]
+        manager.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        return node
+
+    def test_existing_old_acceleration_node_is_due_for_update_without_downloading_weights(self):
+        with workspace() as folder:
+            manager, _ = self.make_manager(folder, installed=True)
+            node = self.acceleration_manifest(manager)
+            engine = folder / "ComfyUI"
+            (engine / "comfyui_version.py").write_text('__version__ = "0.45.0"', encoding="utf-8")
+            destination = engine / "custom_nodes" / node["target"]
+            (destination / ".git").mkdir(parents=True)
+            old = "52b5f1e2345c2d06b9c7457131dbada2872ae7d2"
+            new = "c86419305a4563b54aa988722ef7c0dcb465a385"
+            self.assertEqual(node["revision"], new)
+            with patch("model_updates.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout=old)):
+                status = manager.inspect()
+                self.assertTrue(status["should_prompt"])
+                self.assertEqual(status["required_bytes"], 0)
+                self.assertEqual(status["custom_nodes"][0]["actual_revision"], old)
+            with patch("model_update_worker.run", side_effect=[node["repo_url"], "", old, "", ""]) as run:
+                install_custom_node(engine, node)
+            self.assertEqual(run.call_args_list[-2:], [
+                call(["git", "fetch", "--depth", "1", "origin", new], cwd=destination),
+                call(["git", "checkout", "--detach", new], cwd=destination),
+            ])
+            with patch("model_updates.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout=new)):
+                self.assertFalse(manager.inspect()["update_available"])
+
+    def test_old_engine_reports_incompatible_node_before_checkout(self):
+        with workspace() as folder:
+            manager, _ = self.make_manager(folder, installed=True)
+            node = self.acceleration_manifest(manager)
+            engine = folder / "ComfyUI"
+            (engine / "comfyui_version.py").write_text('__version__ = "0.39.0"', encoding="utf-8")
+            status = manager.inspect()
+            self.assertFalse(status["supported"])
+            self.assertFalse(status["should_prompt"])
+            self.assertIn("0.40.0", status["unavailable_reason"])
+            with patch("model_update_worker.run") as run, self.assertRaises(ModelUpdateError):
+                install_custom_node(engine, node)
+            run.assert_not_called()
 
 
 if __name__ == "__main__":

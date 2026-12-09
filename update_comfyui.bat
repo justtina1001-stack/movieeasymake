@@ -1,9 +1,13 @@
 @echo off
 setlocal
-cd /d "%~dp0ComfyUI"
-git pull --ff-only
-if errorlevel 1 goto :failed
-".venv\Scripts\python.exe" -m pip install -r requirements.txt
+cd /d "%~dp0"
+if not exist "H3Studio\.venv\Scripts\python.exe" (
+  echo [ERROR] Run setup_h3_studio.bat first.
+  pause
+  exit /b 1
+)
+echo Finish jobs and close Studio and ComfyUI before updating the pinned engine.
+"H3Studio\.venv\Scripts\python.exe" -X utf8 "H3Studio\update_comfyui.py" %*
 if errorlevel 1 goto :failed
 echo ComfyUI update completed.
 pause

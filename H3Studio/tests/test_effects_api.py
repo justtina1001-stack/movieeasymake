@@ -82,7 +82,10 @@ class EffectsAPITests(unittest.IsolatedAsyncioTestCase):
         make_video(self.source)
         self.source_hash = hashlib.sha256(self.source.read_bytes()).hexdigest()
         self.generator = Generator(self.source)
-        self.comfy = type("Comfy", (), {"system_stats": AsyncMock(return_value=None), "model_inventory": AsyncMock(return_value={})})()
+        self.comfy = type("Comfy", (), {"is_starting": False,
+                                        "system_stats": AsyncMock(return_value={"devices": [{"name": "GPU"}]}),
+                                        "model_inventory": AsyncMock(return_value={"fl2va": True, "text_encoder": True,
+                                                                                   "video_vae_fp16": True, "audio_vae": True})})()
         self.app = web.Application()
         self.app["assets"], self.app["jobs"], self.app["comfy"] = self.assets, self.generator, self.comfy
         self.app["prepare_generation_payload"] = AsyncMock(side_effect=lambda payload: copy.deepcopy(payload))
@@ -117,6 +120,8 @@ class EffectsAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(packet["generation"])
         self.assertIn("不送出", packet["prompt"])
         self.app["prepare_generation_payload"].assert_not_awaited()
+        self.comfy.system_stats.assert_not_awaited()
+        self.comfy.model_inventory.assert_not_awaited()
         self.assertEqual(self.generator.creates, [])
         self.assertEqual(self.manager.jobs, {})
         self.assertAlmostEqual(packet["source_info"]["duration"], 2, places=2)
@@ -136,6 +141,66 @@ class EffectsAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(await response.read(), b"output")
         self.assertEqual(response.headers["Cache-Control"], "no-store")
+
+    async def test_delete_removes_only_the_selected_effect_and_all_its_revisions(self):
+        selected = await self.create(await self.preview())
+        selected_id = selected["id"]
+        original = await self.finish(selected_id)
+        url = f"/api/effects/jobs/{selected_id}"
+        response = await self.client.post(url + "/retry", json={})
+        self.assertEqual(response.status, 202)
+        await self.finish(selected_id)
+        other = await self.create(await self.preview())
+        await self.finish(other["id"])
+        output = self.manager.output_dir / selected_id
+        self.assertTrue((output / "r0001" / "sequence.zip").exists())
+        self.assertTrue((output / "r0002" / "sequence.zip").exists())
+
+        response = await self.client.delete(url)
+        self.assertEqual(response.status, 200, await response.text())
+        self.assertEqual(await response.json(), {"deleted": True, "job_id": selected_id, "cleanup_pending": False})
+        self.assertFalse(output.exists())
+        self.assertFalse((self.manager.job_dir / f"{selected_id}.json").exists())
+        self.assertEqual(hashlib.sha256(self.source.read_bytes()).hexdigest(), self.source_hash)
+        self.assertTrue((self.manager.output_dir / other["id"] / "r0001" / "sequence.zip").exists())
+        self.assertNotIn(selected_id, EffectJobManager(self.app, self.root).jobs)
+        self.assertEqual((await self.client.get(url)).status, 404)
+        self.assertEqual((await self.client.get(original["files"][0]["url"])).status, 404)
+        listed = await (await self.client.get("/api/effects/jobs")).json()
+        self.assertIs(listed["delete_supported"], True)
+        self.assertEqual([job["id"] for job in listed["items"]], [other["id"]])
+
+    async def test_delete_requires_terminal_status_and_preserves_generated_child(self):
+        make_video(self.source, seconds=6)
+        job = await self.create(await self.preview(self.payload(source_mode="text", prompt="Orange flame")))
+        url = f'/api/effects/jobs/{job["id"]}'
+        response = await self.client.delete(url)
+        self.assertEqual(response.status, 409)
+        self.assertIn("仍在處理", (await response.json())["error"])
+        response = await self.client.post(url + "/cancel")
+        cancelled = await response.json()
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertEqual((await self.client.delete(url)).status, 200)
+        self.assertIn(cancelled["child_job_id"], self.generator.jobs)
+        self.assertTrue(self.source.exists())
+
+    async def test_delete_retries_locked_output_cleanup_on_startup(self):
+        job = await self.create(await self.preview())
+        identifier = job["id"]
+        await self.finish(identifier)
+        self.manager.update(identifier, status="needs_adjustment")
+        marker = self.manager.job_dir / f"{identifier}.deleted"
+        output = self.manager.output_dir / identifier
+        with self.assertLogs("effects", level="WARNING"), patch("effects.shutil.rmtree", side_effect=PermissionError):
+            response = await self.client.delete(f"/api/effects/jobs/{identifier}")
+        self.assertTrue((await response.json())["cleanup_pending"])
+        self.assertTrue(marker.is_file())
+        self.assertTrue(output.is_dir())
+        restarted = EffectJobManager(self.app, self.root)
+        self.assertNotIn(identifier, restarted.jobs)
+        await restarted.cleanup_deleted_jobs()
+        self.assertFalse(marker.exists())
+        self.assertFalse(output.exists())
 
     async def test_mutation_of_reviewed_spec_and_receipt_replay_are_rejected(self):
         packet = await self.preview()
@@ -246,6 +311,7 @@ class EffectsAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.generator.jobs[unrelated]["status"], "running")
 
     async def test_freevideo_quality_is_reviewed_and_the_exact_approved_recipe_reaches_queue(self):
+        self.comfy.model_inventory.return_value = {"freevideo_nodes_ready": True, "freevideo_runtime_ready": True}
         packet = await self.preview(self.payload(source_mode="text", source_asset_id=None, duration=1,
                                                 video_model="freevideo_vdn_h3", freevideo_quality="high"))
         self.assertEqual(packet["generation"]["video_model"], "freevideo_vdn_h3")
@@ -348,6 +414,96 @@ class EffectsAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.generator.creates, [])
         job = await self.create(packet, original_prompt_confirmed=True)
         await self.manager.cancel(job["id"])
+
+    async def test_original_preview_bypasses_translation_and_freezes_the_reviewed_prompt(self):
+        original = "細小火花向上飄散"
+        translated = "Small sparks drift upward"
+
+        async def prepare(payload):
+            if payload["translate_directions"]:
+                return {**payload, "prompt": payload["prompt"].replace(original, translated),
+                        "h3_translation": {"status": "translated"}}
+            return {**payload, "h3_translation": {"status": "disabled"}}
+
+        preparation = self.app["prepare_generation_payload"]
+        preparation.side_effect = prepare
+        payload = self.payload(source_mode="text", source_asset_id=None, prompt=original)
+        default_packet = await self.preview(payload)
+        packet = await self.preview({**payload, "use_original_prompt": True})
+        self.assertEqual([call.args[0]["translate_directions"] for call in preparation.await_args_list], [True, False])
+        self.assertIn(translated, default_packet["prompt"])
+        self.assertIn(original, packet["prompt"])
+        self.assertEqual(packet["generation"]["h3_translation"]["status"], "disabled")
+        self.assertEqual(packet["spec"], default_packet["spec"])
+        self.assertNotIn("use_original_prompt", packet["spec"])
+        self.assertEqual(self.generator.creates, [])
+        self.assertEqual(self.manager.jobs, {})
+
+        job = await self.create(packet)
+        await asyncio.sleep(0)
+        compiled, prepared, _ = self.generator.creates[0]
+        self.assertEqual(compiled.prompt, packet["prompt"])
+        self.assertIs(prepared["translate_directions"], False)
+        self.assertEqual(preparation.await_count, 2)
+        await self.manager.cancel(job["id"])
+
+    async def test_original_preview_rejects_non_boolean_option(self):
+        payload = self.payload(source_mode="text", source_asset_id=None)
+        for value in ("true", 1, None):
+            with self.subTest(value=value):
+                response = await self.client.post("/api/effects/preview", json={**payload, "use_original_prompt": value})
+                self.assertEqual(response.status, 400, await response.text())
+        self.app["prepare_generation_payload"].assert_not_awaited()
+        self.assertEqual(self.manager.jobs, {})
+
+    async def test_dmad_original_preview_while_engine_starts_keeps_receipt_for_retry(self):
+        self.comfy.is_starting = True
+        ready_stats = self.comfy.system_stats.return_value
+        self.comfy.system_stats.return_value = None
+        catalog = await self.client.get("/api/effects/catalog")
+        self.assertEqual(catalog.status, 200)
+        capabilities = await catalog.json()
+        self.assertTrue(capabilities["preview_while_starting_supported"])
+        self.assertTrue(capabilities["original_prompt_preview_supported"])
+        packet = await self.preview(self.payload(source_mode="text", source_asset_id=None, video_model="dmad_h3_8step",
+                                                 prompt="細小火花向上飄散", use_original_prompt=True))
+        self.assertIn("細小火花向上飄散", packet["prompt"])
+        self.assertEqual(packet["generation"]["video_model"], "dmad_h3_8step")
+        self.comfy.system_stats.assert_not_awaited()
+        self.comfy.model_inventory.assert_not_awaited()
+
+        submitted = {**packet["spec"], "review_receipt": packet["review_receipt"]}
+        response = await self.client.post("/api/effects/jobs", json=submitted)
+        self.assertEqual(response.status, 503, await response.text())
+        self.assertIn("正在啟動", (await response.json())["error"])
+        self.assertFalse(self.manager.jobs)
+        self.assertFalse(self.generator.creates)
+        self.comfy.model_inventory.assert_not_awaited()
+
+        self.comfy.is_starting = False
+        self.comfy.system_stats.return_value = ready_stats
+        self.comfy.model_inventory.return_value.update(dmad_h3_8step=True, dmad_h3_nodes_ready=True)
+        job = await self.create(packet)
+        self.comfy.model_inventory.assert_awaited_once_with(refresh=True)
+        await asyncio.sleep(0)
+        self.assertEqual(self.generator.creates[0][0].prompt, packet["prompt"])
+        await self.manager.cancel(job["id"])
+
+    async def test_confirm_checks_selected_recipe_and_dmad_duration_before_queueing(self):
+        self.comfy.model_inventory.return_value.update(dmad_h3_8step=True, dmad_h3_nodes_ready=True)
+        recipe_cases = [
+            ("freevideo_vdn_h3", 5, "FreeVideo"),
+            ("dmad_h3_8step", 6, "省顯存節點"),
+        ]
+        for model, duration, expected_error in recipe_cases:
+            with self.subTest(model=model, duration=duration):
+                packet = await self.preview(self.payload(source_mode="text", source_asset_id=None,
+                                                         video_model=model, source_duration=duration))
+                response = await self.client.post("/api/effects/jobs", json={**packet["spec"], "review_receipt": packet["review_receipt"]})
+                self.assertEqual(response.status, 503, await response.text())
+                self.assertIn(expected_error, (await response.json())["error"])
+                self.assertFalse(self.manager.jobs)
+                self.assertFalse(self.generator.creates)
 
     async def test_failed_processing_can_retry_from_source_without_resubmission(self):
         self.generator.complete_immediately = True
@@ -592,15 +748,34 @@ class EffectsAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 404)
 
     async def test_import_is_available_when_engine_is_offline(self):
+        self.comfy.system_stats.return_value = None
         response = await self.client.get("/api/effects/status")
         data = await response.json()
         self.assertEqual(response.status, 200)
         self.assertFalse(data["ready"])
+        self.assertFalse(data["starting"])
         self.assertTrue(data["import_ready"])
+        self.assertTrue(data["original_prompt_preview_supported"])
+        self.assertTrue(data["preview_while_starting_supported"])
         self.comfy.model_inventory.assert_not_awaited()
+        self.comfy.system_stats.reset_mock()
         packet = await self.preview()
         job = await self.create(packet)
         self.assertEqual((await self.finish(job["id"]))["status"], "completed")
+        self.comfy.system_stats.assert_not_awaited()
+        self.comfy.model_inventory.assert_not_awaited()
+
+    async def test_startup_status_keeps_import_and_original_preview_capability_on_status_error(self):
+        self.comfy.is_starting = True
+        self.comfy.system_stats.side_effect = RuntimeError("正在初始化")
+        response = await self.client.get("/api/effects/status")
+        data = await response.json()
+        self.assertEqual(response.status, 200)
+        self.assertFalse(data["ready"])
+        self.assertTrue(data["starting"])
+        self.assertTrue(data["import_ready"])
+        self.assertTrue(data["original_prompt_preview_supported"])
+        self.assertTrue(data["preview_while_starting_supported"])
 
     async def test_reference_only_inventory_does_not_advertise_text_effect_generation(self):
         self.comfy.system_stats.return_value = {"devices": [{"name": "GPU"}]}

@@ -94,6 +94,21 @@ class FreeVideoRuntimeTests(unittest.TestCase):
         (self.node / "node_version.py").write_bytes(current)
         self.assertFalse(self.status()["ready"])
 
+    def test_previous_preview_release_keeps_its_original_dependency_hashes(self):
+        self.use_previous_release()
+        descriptor = self.node / "dependencies.json"
+        descriptor.write_bytes(b"old deps")
+        self.manifest["source_files"] = {"dependencies.json": hashlib.sha256(b"new deps").hexdigest(),
+                                         "optional-pack.json": hashlib.sha256(b"fast pack").hexdigest()}
+        self.manifest["previous_release"].update(
+            source_files={"dependencies.json": runtime.file_sha256(descriptor)}, preview_compatible=True)
+        status = self.status()
+        self.assertTrue(status["ready"])
+        self.assertTrue(status["preview_compatible"])
+        self.assertFalse(status["fast_compatible"])
+        descriptor.write_bytes(b"new deps")
+        self.assertFalse(self.status()["ready"])
+
     def try_upgrade(self, *, fail_after_install=False):
         current = self.use_previous_release()
         def stage(directory, manifest, *, source_dir):
@@ -225,6 +240,20 @@ class FreeVideoRuntimeTests(unittest.TestCase):
         command = setup.bootstrap_command(Path(self.machine["python"]), self.node, self.engine, self.install, probe_gate=gate)
         self.assertEqual(command[command.index("--probe-gate") + 1], str(gate))
         self.assertIn("--no-launch", command)
+
+    def test_optional_fast_installer_uses_private_Python_and_model_root(self):
+        captured = {}
+        def runner(command, *, cwd, env):
+            captured.update(command=command, cwd=cwd, env=env)
+        with (patch.object(setup.platform, "system", return_value="Windows"),
+              patch.object(setup, "read_manifest", return_value=self.manifest),
+              patch.object(setup, "ensure_source", return_value=self.node)):
+            result = setup.install_fast_pack(self.engine, self.install, runner=runner)
+        self.assertTrue(result["fast_pack_ready"])
+        self.assertEqual(captured["command"][0], self.machine["python"])
+        self.assertEqual(captured["command"][-2:], [self.machine["model_root"], str(self.install)])
+        self.assertEqual(captured["cwd"], self.node)
+        self.assertEqual(captured["env"]["FREEVIDEO_HOME"], str(self.install))
 
 
 class Response(io.BytesIO):

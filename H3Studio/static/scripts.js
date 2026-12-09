@@ -692,6 +692,9 @@ if (typeof document !== "undefined") {
     const fixedVideo = ["fasth3_omni_nvfp4", "pika_h3_flex", "h3_ref_patch", "freevideo_vdn_h3"].includes(selectedVideoModel);
     const freevideo = selectedVideoModel === "freevideo_vdn_h3";
     $("scriptFreevideoQualityWrap").classList.toggle("hidden", !freevideo);
+    const fastOption = Array.from($("scriptFreevideoQuality").options || []).find(option => option.value === "fast");
+    const fastReady = state.videoModels.find(item => item.id === "freevideo_vdn_h3")?.freevideo_fast_supported === true;
+    if (fastOption) fastOption.disabled = !fastReady;
     const videoModelError = scriptVideoModelError(selectedVideoProject);
     $("scriptVideoModelHint").textContent = videoModelError || (freevideo ? "FreeVideo 自動管理顯存與解碼；多模態仍屬實驗，角色外觀、聲線與嘴型需檢查生成結果。原本 H3 LoRA 選擇會保留。" : fixedVideo
       ? `${scriptVideoModelLabel(selectedVideoModel)}；每鏡使用專用 ${selectedVideoModel === "pika_h3_flex" ? 6 : selectedVideoModel === "h3_ref_patch" ? 20 : 8} 步設定，不另套 H3 Turbo、自訂 LoRA 或 H3 省顯存。原本 H3 LoRA 選擇會保留。`
@@ -1102,6 +1105,7 @@ if (typeof document !== "undefined") {
     const profile = state.videoModels.find(item => item.id === selection);
     if (!profile) return "目前主機未提供所選影片模型，選擇已保留。";
     if (!profile.ready || profile.mode_ready?.r2v === false) return profile.error || "所選影片模型的多模態生成尚未就緒。";
+    if (selection === "freevideo_vdn_h3" && project?.video_settings?.freevideo_quality === "fast" && profile.freevideo_fast_supported !== true) return "Fast 極速檔尚未就緒；請在 GPU 主機執行 setup_freevideo.bat --install-fast。";
     if (Array.isArray(profile.modes) && !profile.modes.includes("r2v")) return "所選影片模型尚未支援劇本所需的多模態模式，請切換 H3。";
     return "";
   }
@@ -1118,8 +1122,8 @@ if (typeof document !== "undefined") {
       const quality = item.quality_mode || "native";
       const freevideo = item.video_model === "freevideo_vdn_h3";
       const freevideoQuality = item.freevideo_quality || "medium";
-      const qualityLabel = freevideo ? ({ light: "FreeVideo Light · 快速預覽", medium: "FreeVideo Medium · 標準", high: "FreeVideo High · 精細", max: "FreeVideo Max · 極致" })[freevideoQuality] || freevideoQuality : ({ native: "原生／模型專用設定", turbo: "Turbo 快速預覽 · 自動適配", turbo_fast: "FL2VA Turbo · 4 步 v1.1", turbo_quality: "FL2VA Turbo · 8 步 v1.0", turbo_audio: "FL2VA Turbo · 4 步 v1.2", turbo_ref_quality: "Ref Turbo · 8 步 v1.0", turbo_fast_v13: "FL2VA Turbo · 4 步 v1.3", turbo_quality_v11: "FL2VA Turbo · 8 步 v1.1", turbo_ref_fast_v10: "Ref Turbo · 4 步 v1.0", turbo_ref_quality_v11: "Ref Turbo · 8 步 v1.1", turbo_sla: "實驗性 Turbo-SLA", sparse_experimental: "實驗性稀疏加速" })[quality] || quality;
-      const stepsLabel = freevideo ? ({ light: "8＋3 步（兩階段）", medium: "8＋3 步（兩階段）", high: "16 步（單階段）", max: "20 步（單階段）" })[freevideoQuality] || "依 FreeVideo 品質設定" : `${item.steps ?? "依模型設定"}${Number.isFinite(item.steps) ? " 步" : ""}`;
+      const qualityLabel = freevideo ? ({ fast: "FreeVideo Fast · 兩步極速（實驗）", light: "FreeVideo Light · 快速預覽", medium: "FreeVideo Medium · 標準", high: "FreeVideo High · 精細", max: "FreeVideo Max · 極致" })[freevideoQuality] || freevideoQuality : ({ native: "原生／模型專用設定", turbo: "Turbo 快速預覽 · 自動適配", turbo_fast: "FL2VA Turbo · 4 步 v1.1", turbo_quality: "FL2VA Turbo · 8 步 v1.0", turbo_audio: "FL2VA Turbo · 4 步 v1.2", turbo_ref_quality: "Ref Turbo · 8 步 v1.0", turbo_fast_v13: "FL2VA Turbo · 4 步 v1.3", turbo_quality_v11: "FL2VA Turbo · 8 步 v1.1", turbo_ref_fast_v10: "Ref Turbo · 4 步 v1.0", turbo_ref_quality_v11: "Ref Turbo · 8 步 v1.1", turbo_sla: "實驗性 Turbo-SLA", sparse_experimental: "實驗性稀疏加速" })[quality] || quality;
+      const stepsLabel = freevideo ? ({ fast: "2 步（單階段）", light: "8＋3 步（兩階段）", medium: "8＋3 步（兩階段）", high: "16 步（單階段）", max: "20 步（單階段）" })[freevideoQuality] || "依 FreeVideo 品質設定" : `${item.steps ?? "依模型設定"}${Number.isFinite(item.steps) ? " 步" : ""}`;
       const adapter = item.model_adapter || item.turbo_lora;
       const recipe = [`生成品質：${qualityLabel}`, `採樣步數：${stepsLabel}`, ...(freevideo && ["light", "medium"].includes(freevideoQuality) ? ["品質提醒：小尺寸的 Light／Medium 可能使用相同計畫，實際尺寸依作者保護規則調整，不保證品質或速度差異。"] : []), ...(adapter ? [`內建組件：${String(adapter).split(/[\\/]/).pop()}`] : []), ...(item.scheduler === "manual" ? ["時間表：作者專用設定"] : [])].join("\n");
       return `鏡頭 ${index + 1 + startIndex} · ${item.scene_title || item.scene_id || ""}／${item.shot_title || item.shot_id || ""}\n模型：${scriptVideoModelLabel(item.video_model || "h3")} · ${item.duration ?? "?"} 秒 · ${item.width || "?"} × ${item.height || "?"} · Seed：${item.seed ?? "依保存設定"}\n${recipe}\n素材對應：\n${materials}\n${item.warnings?.length ? `提醒：${item.warnings.join("；")}\n` : ""}\n${item.prompt || ""}`;

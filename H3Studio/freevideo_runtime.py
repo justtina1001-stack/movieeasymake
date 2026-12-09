@@ -48,9 +48,15 @@ def _required_path(value, *, directory=False) -> Path:
     return path.resolve()
 
 
+def pinned_release(manifest: dict, source_revision: str) -> dict | None:
+    releases = (manifest, manifest.get("previous_release"), *manifest.get("legacy_releases", ()))
+    return next((release for release in releases
+                 if release and release["source_revision"] == source_revision), None)
+
+
 def verify_source_files(node: Path, manifest: dict, release: dict) -> None:
     node = node.resolve()
-    files = {**manifest["source_files"], **release.get("revision_files", {})}
+    files = {**release.get("source_files", manifest["source_files"]), **release.get("revision_files", {})}
     for name, checksum in files.items():
         source_file = (node / name).resolve()
         if not source_file.is_relative_to(node) or file_sha256(source_file) != checksum:
@@ -78,8 +84,8 @@ def freevideo_runtime_status(comfy_dir: Path) -> dict:
             raise ValueError("Unverified installation.")
         source_revision = receipt.get("source_revision")
         current = source_revision == manifest["source_revision"]
-        release = manifest if current else manifest.get("previous_release")
-        if not release or source_revision != release["source_revision"]:
+        release = pinned_release(manifest, source_revision)
+        if not release:
             raise ValueError("Unverified FreeVideo revision.")
         verify_source_files(node, manifest, release)
         machine = _json(root / "machine.json")
@@ -124,9 +130,41 @@ def freevideo_runtime_status(comfy_dir: Path) -> dict:
             if not path.is_relative_to(cache) or not path.is_file() or path.stat().st_size != size:
                 raise ValueError("Missing or partial model group.")
         result.update(ready=True, error=None, source_revision=source_revision, release=release.get("release"),
-                      preview_compatible=current, prepared_format=machine["prepared_format"],
+                      preview_compatible=current or release.get("preview_compatible") is True,
+                      fast_compatible=current, prepared_format=machine["prepared_format"],
                       model_revision=machine["model_revision"], groups=len(groups))
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         if result.get("root"):
             result["error"] = "FreeVideo／VDN-H3 安裝尚未完成或檔案已變更，請在 GPU 主機重新執行 setup_freevideo.bat；既有模型不受影響。"
     return result
+
+
+async def freevideo_fast_api_ready(base_url: str, *, headers: dict[str, str] | None = None,
+                                  require_compatible: bool = False) -> bool:
+    """Ask the upstream optional-pack status route, retaining only readiness."""
+    import asyncio
+    import aiohttp
+
+    try:
+        timeout = aiohttp.ClientTimeout(total=1.5)
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
+            async with session.get(f"{base_url}/freevideo/fast-pack", headers=headers,
+                                   allow_redirects=False) as response:
+                if response.status != 200:
+                    return False
+                status = await response.json()
+                if not isinstance(status, dict) or status.get("published") is not True or status.get("present") is not True:
+                    return False
+            if not require_compatible:
+                return True
+            # Unlike the locally pinned INT8 runtime, a remote node can have
+            # the files downloaded but be configured for an FP8 model.
+            async with session.get(f"{base_url}/freevideo/capabilities", headers=headers,
+                                   allow_redirects=False) as response:
+                if response.status != 200:
+                    return False
+                state = await response.json()
+                fast = state.get("fast_mode") if isinstance(state, dict) else None
+                return isinstance(fast, dict) and fast.get("listed") is True
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, UnicodeError):
+        return False

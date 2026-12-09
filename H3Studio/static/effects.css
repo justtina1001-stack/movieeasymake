@@ -3,3 +3,4 @@
 .effects-review #effectOriginalChoice.hidden{display:none}
 #effectResultsTitle{scroll-margin-top:140px}
 #effectOutputSummary{white-space:pre-line}.effects-page input:disabled,.effects-page select:disabled{opacity:.55;cursor:not-allowed}
+.effects-submit-actions{display:grid;gap:8px}.effects-submit-actions #previewEffectOriginal{justify-self:start}

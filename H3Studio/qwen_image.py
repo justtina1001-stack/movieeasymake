@@ -1,4 +1,4 @@
-"""Qwen, FLUX and Anima image jobs on the existing local or shared engine."""
+"""Qwen, FLUX, Anima and H3 Image jobs on the existing local/shared engine."""
 from __future__ import annotations
 
 import asyncio
@@ -23,10 +23,14 @@ from flux3_image import build_workflow as build_flux3_workflow, capabilities as 
 from flux3_image_models import STEPS as FLUX3_STEPS
 from anima_rgba import (build_workflow as build_anima_workflow, capabilities as anima_capabilities,
                         validate_request as validate_anima_request, compiled_fields as anima_compiled_fields)
+from h3_image import (build_workflow as build_h3_image_workflow, capabilities as h3_image_capabilities,
+                      validate_request as validate_h3_image_request, compiled_fields as h3_image_compiled_fields,
+                      editing_dimensions as h3_image_editing_dimensions,
+                      reference_canvas_size as h3_image_reference_canvas_size)
 
 ACTIVE = {"queued", "preparing", "running"}
 MAX_SEED = 2**53 - 1
-MODEL_VARIANTS = ("standard", "turbo", "flux3", "anima_rgba")
+MODEL_VARIANTS = ("standard", "turbo", "flux3", "anima_rgba", "h3_image")
 
 
 def node_enum_choices(schema, name):
@@ -79,7 +83,7 @@ def compile_image_request(payload):
         raise RequestError("圖片模式必須是文字生圖或參考圖編輯。")
     variant = payload.get("model_variant", "standard")
     if variant not in MODEL_VARIANTS:
-        raise RequestError("圖片模型必須是 Qwen 標準、官方 Turbo、FLUX 3 或 Anima RGBA。")
+        raise RequestError("圖片模型必須是 Qwen 標準、官方 Turbo、FLUX 3、Anima RGBA 或 MiniMax H3 Image。")
     refs = payload.get("image_asset_ids", [])
     if not isinstance(refs, list) or len(refs) > 10 or any(not isinstance(x, str) or not re.fullmatch(r"[a-f0-9]{32}", x) for x in refs):
         raise RequestError("參考圖片最多 10 張，且必須先上傳。")
@@ -87,6 +91,8 @@ def compile_image_request(payload):
         validate_flux3_request(payload)
     elif variant == "anima_rgba":
         validate_anima_request(payload)
+    elif variant == "h3_image":
+        validate_h3_image_request(payload)
     if mode == "edit" and not refs:
         raise RequestError("圖片編輯至少需要一張參考圖片。")
     if mode == "generate" and refs:
@@ -111,7 +117,8 @@ def compile_image_request(payload):
         if flag in payload and not isinstance(payload[flag], bool):
             raise RequestError(f"{flag} 必須為布林值。")
     seed = secrets.randbelow(MAX_SEED + 1) if payload.get("seed_auto", True) else integer("seed", 42, 0, MAX_SEED)
-    default_name = ("Anima 透明動漫圖" if variant == "anima_rgba" else
+    default_name = (("H3 Image 改圖" if mode == "edit" else "H3 Image 生圖") if variant == "h3_image" else
+                    "Anima 透明動漫圖" if variant == "anima_rgba" else
                     ("FLUX 3 改圖" if mode == "edit" else "FLUX 3 生圖") if variant == "flux3" else "Qwen 圖片")
     name = str(payload.get("name") or default_name).strip()
     if len(name) > 80:
@@ -137,17 +144,21 @@ def compile_image_request(payload):
             result["reference_megapixels"] = 1.0
     elif variant == "anima_rgba":
         result.update(anima_compiled_fields(payload))
+    elif variant == "h3_image":
+        result.update(h3_image_compiled_fields(payload))
     return result
 
 
 def build_image_workflow(compiled, uploaded, job_id):
     variant = compiled.get("model_variant", "standard")
     if variant not in MODEL_VARIANTS:
-        raise RequestError("圖片模型必須是 Qwen 標準、官方 Turbo、FLUX 3 或 Anima RGBA。")
+        raise RequestError("圖片模型必須是 Qwen 標準、官方 Turbo、FLUX 3、Anima RGBA 或 MiniMax H3 Image。")
     if variant == "flux3":
         return build_flux3_workflow(compiled, uploaded, job_id)
     if variant == "anima_rgba":
         return build_anima_workflow(compiled, uploaded, job_id)
+    if variant == "h3_image":
+        return build_h3_image_workflow(compiled, uploaded, job_id)
     validate_variant_lora(variant, compiled.get("lora_name"), compiled.get("lora_strength", 1))
     def node(kind, **inputs):
         return {"class_type": kind, "inputs": inputs}
@@ -294,7 +305,8 @@ async def _qwen_capabilities(comfy):
 
 async def image_capabilities(comfy):
     # Independent probes keep either family usable when the other is absent.
-    qwen, flux, anima = await asyncio.gather(_qwen_capabilities(comfy), flux3_capabilities(comfy), anima_capabilities(comfy))
+    qwen, flux, anima, h3_image = await asyncio.gather(_qwen_capabilities(comfy), flux3_capabilities(comfy),
+                                                     anima_capabilities(comfy), h3_image_capabilities(comfy))
     for profile in qwen["variants"]:
         profile.update(modes=["generate", "edit"], reference_limit=10, transparent_supported=True,
                        lora_supported=profile["id"] == "standard", license_url=LICENSE_URL)
@@ -303,7 +315,9 @@ async def image_capabilities(comfy):
                                "installed": profile.get("model_installed", False)}] + [dict(item) for item in qwen["models"][1:]])
     qwen["variants"].append(flux)
     qwen["variants"].append(anima)
+    qwen["variants"].append(h3_image)
     qwen["anima_rgba"] = anima
+    qwen["h3_image"] = h3_image
     qwen["ready"] = any(profile["ready"] for profile in qwen["variants"])
     if qwen["ready"]:
         qwen["error"] = None
@@ -370,15 +384,29 @@ class ImageJobManager:
             return self._create_job(compiled)
 
     def _create_job(self, compiled):
+        first_image_size = None
         for asset_id in compiled["image_asset_ids"]:
             path = self.assets.path_for(asset_id)
             try:
                 with Image.open(path) as image:
                     if image.width * image.height > 40_000_000:
                         raise RequestError("參考圖過大，請先縮小到 4,000 萬畫素以內。")
+                    if first_image_size is None:
+                        first_image_size = image.size
+                        # LoadImage applies EXIF orientation. Match its upright
+                        # canvas using metadata only, without decoding a large
+                        # reference on the event loop or modifying the source.
+                        if compiled.get("model_variant") == "h3_image" and compiled["mode"] == "edit":
+                            first_image_size = h3_image_reference_canvas_size(image, path)
                     image.verify()
-            except (OSError, ValueError) as error:
+            except RequestError:
+                raise
+            except (OSError, ValueError, SyntaxError) as error:
                 raise RequestError("參考素材必須是有效圖片。") from error
+        if compiled.get("model_variant") == "h3_image" and compiled["mode"] == "edit":
+            width, height = h3_image_editing_dimensions(first_image_size)
+            compiled = {**compiled, "width": width, "height": height,
+                        "source_image_size": list(first_image_size), "output_size_policy": "reference_aspect_1mp"}
         job_id = uuid.uuid4().hex
         self.jobs[job_id] = {**compiled, "id": job_id, "type": "qwen_image", "status": "queued",
                              "progress": 0, "prompt_id": None, "error": None, "created_at": now()}
@@ -405,6 +433,11 @@ class ImageJobManager:
                 raise RequestError("放大結果尺寸與要求不符。")
             if job.get("model_variant") == "flux3" and job["mode"] == "generate" and (width, height) != (job["width"], job["height"]):
                 raise RequestError("FLUX 3 生圖結果尺寸與要求不符，請檢查目前引擎。")
+            if job.get("model_variant") == "h3_image":
+                if (width, height) != (job["width"], job["height"]):
+                    raise RequestError("MiniMax H3 Image 結果尺寸與已確認的輸出規則不符，請檢查目前引擎。")
+                if image.format != "PNG":
+                    raise RequestError("MiniMax H3 Image 未回傳有效的最終 PNG。")
             rgba = image.mode == "RGBA"
             if job.get("model_variant") == "anima_rgba":
                 if (width, height) != (job["width"], job["height"]):
@@ -456,18 +489,18 @@ class ImageJobManager:
                 else:
                     variant = job.get("model_variant", "standard")
                     if variant not in MODEL_VARIANTS:
-                        raise RequestError("圖片模型必須是 Qwen 標準、官方 Turbo、FLUX 3 或 Anima RGBA。")
+                        raise RequestError("圖片模型必須是 Qwen 標準、官方 Turbo、FLUX 3、Anima RGBA 或 MiniMax H3 Image。")
                     profiles = status.get("variants")
                     profile = next((item for item in profiles or [] if item.get("id") == variant), None)
                     # Older standard-job consumers can still supply legacy status;
                     # Turbo always requires its own positive readiness result.
                     ready = profile.get("ready", False) if profile else variant == "standard" and profiles is None and status.get("ready", False)
-                    if variant in {"flux3", "anima_rgba"} and profile:
+                    if variant in {"flux3", "anima_rgba", "h3_image"} and profile:
                         mode_ready = profile.get("mode_ready")
                         ready = (ready and mode_ready.get(job["mode"]) is True) if isinstance(mode_ready, dict) else \
                             (ready and job["mode"] in profile.get("modes", ["edit"]))
                     if not ready:
-                        mode_error = (profile or {}).get("mode_errors", {}).get(job["mode"]) if variant in {"flux3", "anima_rgba"} else None
+                        mode_error = (profile or {}).get("mode_errors", {}).get(job["mode"]) if variant in {"flux3", "anima_rgba", "h3_image"} else None
                         if variant == "flux3" and profile and job["mode"] == "generate" and "generate" not in profile.get("modes", []):
                             mode_error = "FLUX 3 文字生圖需要新版 Studio，請更新並重新啟動 Studio。"
                         raise RequestError(mode_error or (profile or {}).get("error") or status.get("error") or "所選圖片模型尚未在目前引擎就緒，請重新檢查模型。")
@@ -476,6 +509,8 @@ class ImageJobManager:
                         validate_flux3_request(job)
                     elif variant == "anima_rgba":
                         validate_anima_request(job)
+                    elif variant == "h3_image":
+                        validate_h3_image_request(job)
                 if is_upscale and not any(m["id"] == job["upscale_model"] and m["installed"] for m in status["models"]):
                     raise RequestError("所選放大模型已不在目前引擎中。")
                 if job.get("lora_name") and job.get("lora_strength", 1) > 0:
@@ -487,7 +522,7 @@ class ImageJobManager:
                 if event.is_set():
                     raise asyncio.CancelledError
                 workflow_job = ({**job, "native_model_names": profile.get("loader_names", {})}
-                                if not is_upscale and variant == "anima_rgba" else job)
+                                if not is_upscale and variant in {"anima_rgba", "h3_image"} else job)
                 workflow = (build_upscale_workflow if is_upscale else build_image_workflow)(workflow_job, uploaded, job_id)
                 (self.job_dir / f"{job_id}.workflow.json").write_text(json.dumps(workflow, ensure_ascii=False), encoding="utf-8")
                 self.update(job_id, status="running", current_node="送出圖片工作", generation_started_at=now())

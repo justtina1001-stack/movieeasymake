@@ -18,6 +18,7 @@ from aiohttp import web
 from queue_snapshot import fetch_queue_snapshot
 from queue_cancel import QueueCancelError, cancel_queue_prompt
 from freevideo_preview_output import freevideo_preview_api_ready, freevideo_staged_output, freevideo_staged_path
+from freevideo_runtime import freevideo_fast_api_ready
 
 
 SAFE_NAME = re.compile(r"[^\w\-\u4e00-\u9fff]+", re.UNICODE)
@@ -376,8 +377,13 @@ class SharedComfyGateway:
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, UnicodeError):
             pass
         result = {"ready": ready}
-        if ready and await freevideo_preview_api_ready(self.upstream_url):
-            result["preview_supported"] = True
+        if ready:
+            preview, fast = await asyncio.gather(freevideo_preview_api_ready(self.upstream_url),
+                                                 freevideo_fast_api_ready(self.upstream_url, require_compatible=True))
+            if preview:
+                result["preview_supported"] = True
+            if fast:
+                result["fast_supported"] = True
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def proxy_upload(self, request: web.Request) -> web.Response:

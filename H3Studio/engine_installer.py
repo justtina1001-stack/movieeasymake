@@ -16,7 +16,8 @@ from runtime_env import inspect_python_candidates
 
 
 COMFY_REPO = "https://github.com/Comfy-Org/ComfyUI.git"
-COMFY_REVISION = "b1a247c9cf9dbfda4b2c0a0c1d50950667eeaa0c"  # ComfyUI v0.42.0, native FastH3 Omni PDD, FLUX 3 and Qwen
+COMFY_RELEASE = "v0.47.0"
+COMFY_REVISION = "4ff9e8438fef74e5953a852e9ce22b738f0c837a"
 LICENSE_URL = "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE"
 EXCLUDED_TERRITORIES = "歐盟、英國、韓國與美國"
 GIB = 1024**3

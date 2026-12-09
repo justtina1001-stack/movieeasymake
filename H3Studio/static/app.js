@@ -1248,7 +1248,7 @@ function setVideoSeedAuto(enabled, persist = true) {
 function currentSettings() {
   const model = $("#videoModel")?.value || "h3";
   const freevideoQuality = $("#freevideoQuality")?.value || "medium";
-  const fixed = { fasth3_omni_nvfp4: { steps: 8, scheduler: "simple" }, pika_h3_flex: { steps: 6, scheduler: "manual" }, h3_ref_patch: { steps: 20, scheduler: "simple" }, freevideo_vdn_h3: { steps: ({ light: 8, medium: 8, high: 16, max: 20 })[freevideoQuality] || 8, scheduler: "simple" }, dmad_h3_8step: { steps: 8, scheduler: "simple" } }[model];
+  const fixed = { fasth3_omni_nvfp4: { steps: 8, scheduler: "simple" }, pika_h3_flex: { steps: 6, scheduler: "manual" }, h3_ref_patch: { steps: 20, scheduler: "simple" }, freevideo_vdn_h3: { steps: ({ fast: 2, light: 8, medium: 8, high: 16, max: 20 })[freevideoQuality] || 8, scheduler: "simple" }, dmad_h3_8step: { steps: 8, scheduler: "simple" } }[model];
   return {
     video_model: model,
     freevideo_quality: freevideoQuality,
@@ -1362,7 +1362,7 @@ function qualityModeCompatible(qualityMode, referenceMode) {
   return !(referenceMode ? flOnlyQualityModes : refOnlyQualityModes).has(qualityMode);
 }
 
-function videoModelSelectionError(selection, mode = null) {
+function videoModelSelectionError(selection, mode = null, freevideoQuality = null) {
   selection ||= "h3";
   if (!["h3", "fasth3_omni_nvfp4", "pika_h3_flex", "h3_ref_patch", "freevideo_vdn_h3", "dmad_h3_8step"].includes(selection)) return "這份設定使用尚未支援的影片模型；原模型選擇已保留，請明確選擇清單中的模型後再生成。";
   if (selection === "dmad_h3_8step" && mode) {
@@ -1379,6 +1379,7 @@ function videoModelSelectionError(selection, mode = null) {
   const profile = videoModelProfiles.find(item => item.id === selection);
   if (!profile) return "目前主機未提供所選影片模型；選擇已保留，請檢查模型設定。";
   if (!profile.ready) return profile.error || "所選影片模型尚未就緒，請先在 GPU 主機安裝模型並確認顯卡支援。";
+  if (selection === "freevideo_vdn_h3" && (freevideoQuality ?? (mode && $("#freevideoQuality")?.value)) === "fast" && profile.freevideo_fast_supported !== true) return freevideoFastSelectionError("fast");
   if (selection === "dmad_h3_8step" && mode === "t2v" && Math.round(Number($("#duration").value) * 24) > 124 && profile.dmad_h3_long_duration_supported !== true) return "目前引擎的 DMAD H3 支援 5 秒；更長的影片需要作者的記憶體最佳化節點。請將原片長度調為 5 秒或切換影片模型。";
   if (mode && profile.mode_ready && profile.mode_ready[mode] !== true) return profile.error || "所選影片模型的此生成方式尚未就緒。";
   if (mode && Array.isArray(profile.modes) && !profile.modes.includes(mode)) return "所選影片模型尚未驗證此生成方式，請切換 H3。";
@@ -1395,7 +1396,7 @@ function videoModelHint(selection) {
 function syncVideoModelStatus() {
   if ($("#videoModelHint")) $("#videoModelHint").textContent = videoModelSelectionError($("#videoModel")?.value || "h3", state.mode) || videoModelHint($("#videoModel")?.value || "h3");
   const project = activeShortFilmProject();
-  if (project && $("#sfVideoModelHint")) $("#sfVideoModelHint").textContent = videoModelHint(project.video_model || "h3");
+  if (project && $("#sfVideoModelHint")) $("#sfVideoModelHint").textContent = videoModelSelectionError(project.video_model || "h3", null, project.freevideo_quality) || videoModelHint(project.video_model || "h3");
 }
 
 function rememberH3ModelSettings() {
@@ -1499,6 +1500,18 @@ function freevideoPreviewSelectionError(quality, mode) {
   return "";
 }
 
+function freevideoFastSelectionError(quality) {
+  if (quality === "fast" && videoModelProfiles.find(item => item.id === "freevideo_vdn_h3")?.freevideo_fast_supported !== true) {
+    return "Fast 極速檔尚未就緒；請在 GPU 主機更新 FreeVideo 並執行 setup_freevideo.bat --install-fast。";
+  }
+  return "";
+}
+
+function syncFreevideoFastOption(id) {
+  const option = Array.from($(id)?.options || []).find(item => item.value === "fast");
+  if (option) option.disabled = Boolean(freevideoFastSelectionError("fast"));
+}
+
 function syncQualityMode(width, height) {
   const select = $("#qualityMode");
   const referenceMode = isReferenceMode();
@@ -1515,6 +1528,7 @@ function syncQualityMode(width, height) {
     select.value = "native";
     for (const id of ["steps", "scheduler", "refImageSize", "memoryOptimization"]) $(`#${id}`).disabled = true;
     $("#memoryOptimization").checked = false;
+    syncFreevideoFastOption("#freevideoQuality");
     const quality = $("#freevideoQuality")?.value || "medium";
     const preview = $("#freevideoPreviewFirst");
     if (preview) {
@@ -1524,7 +1538,8 @@ function syncQualityMode(width, height) {
         ? `${reason}${preview.checked ? " 若要直接生成，請取消勾選。" : ""}`
         : "Light 與 Medium 的預覽續算共用兩階段設定。滿意後從工作卡接續精修，沿用這次的稿件、素材與 Seed。";
     }
-    $("#freevideoQualityHint").textContent = ({ light: "Light：兩階段 8＋3 步，適合先確認構圖與動態；小尺寸時可能與 Medium 使用相同實際計畫。", medium: "Medium：兩階段 8＋3 步，要求較大的第一階段；小尺寸時可能與 Light 相同，不保證更多細節或更慢，以作者實際計畫為準。", high: "High：單階段 16 步，搭配作者的音畫快取；適合比較細節與動態。", max: "Max：單階段 20 步，搭配作者的音畫快取；通常需要較長時間。" })[quality] || "請選擇 FreeVideo 品質，送出前會顯示實際生成設定。";
+    $("#freevideoQualityHint").textContent = ({ fast: "Fast 極速：單階段 2 步、直接像素輸出（實驗）；高動態細節可能閃爍，不提供預覽精修。", light: "Light：兩階段 8＋3 步，適合先確認構圖與動態；小尺寸時可能與 Medium 使用相同實際計畫。", medium: "Medium：兩階段 8＋3 步，要求較大的第一階段；小尺寸時可能與 Light 相同，不保證更多細節或更慢，以作者實際計畫為準。", high: "High：單階段 16 步，搭配作者的音畫快取；適合比較細節與動態。", max: "Max：單階段 20 步，搭配作者的音畫快取；通常需要較長時間。" })[quality] || "請選擇 FreeVideo 品質，送出前會顯示實際生成設定。";
+    if (freevideoFastSelectionError("fast")) $("#freevideoQualityHint").textContent += " " + freevideoFastSelectionError("fast");
     $("#qualityModeTitle").textContent = "FreeVideo 專用生成設定";
     $("#qualityModeHint").textContent = $("#freevideoQualityHint").textContent;
     $("#memoryOptimizationHint").textContent = "FreeVideo 自動管理顯存，原本 H3 的解碼與省顯存設定已保留。";
@@ -2150,6 +2165,10 @@ function showGenerationPreflight(compiled) {
 }
 
 async function prepareGeneration(payload, reuse = true) {
+  if (payload.video_model === "freevideo_vdn_h3") {
+    const error = freevideoFastSelectionError(payload.freevideo_quality);
+    if (error) throw new Error(error);
+  }
   if (payload.freevideo_preview_first === true) {
     const reason = freevideoPreviewSelectionError(payload.freevideo_quality, payload.mode);
     if (reason) throw new Error(`${reason} 若要直接生成，請取消勾選。`);
@@ -2208,8 +2227,8 @@ function generationReviewPromptText(compiled, payload = {}) {
   const freevideoRefinement = freevideo && compiled.freevideo_stage === "refinement";
   const staged = freevideoPreview || freevideoRefinement;
   const freevideoQuality = compiled.freevideo_quality || payload.freevideo_quality || "medium";
-  const qualityLabel = freevideo ? ({ light: "FreeVideo Light · 快速預覽", medium: "FreeVideo Medium · 標準", high: "FreeVideo High · 精細", max: "FreeVideo Max · 極致" })[freevideoQuality] || freevideoQuality : ({ native: "原生／模型專用設定", turbo: "Turbo 快速預覽 · 自動適配", turbo_fast: "FL2VA Turbo · 4 步 v1.1", turbo_quality: "FL2VA Turbo · 8 步 v1.0", turbo_audio: "FL2VA Turbo · 4 步 v1.2", turbo_ref_quality: "Ref Turbo · 8 步 v1.0", turbo_fast_v13: "FL2VA Turbo · 4 步 v1.3", turbo_quality_v11: "FL2VA Turbo · 8 步 v1.1", turbo_ref_fast_v10: "Ref Turbo · 4 步 v1.0", turbo_ref_quality_v11: "Ref Turbo · 8 步 v1.1", turbo_sla: "實驗性 Turbo-SLA", sparse_experimental: "實驗性稀疏加速" })[quality] || quality;
-  const stepsLabel = freevideoPreview ? "8 步（第一階段預覽）" : freevideoRefinement ? "3 步（接續精修）" : freevideo ? ({ light: "8＋3 步（兩階段）", medium: "8＋3 步（兩階段）", high: "16 步（單階段）", max: "20 步（單階段）" })[freevideoQuality] || "依 FreeVideo 品質設定" : `${compiled.steps ?? payload.steps ?? "依模型設定"}${Number.isFinite(compiled.steps ?? payload.steps) ? " 步" : ""}`;
+  const qualityLabel = freevideo ? ({ fast: "FreeVideo Fast · 兩步極速（實驗）", light: "FreeVideo Light · 快速預覽", medium: "FreeVideo Medium · 標準", high: "FreeVideo High · 精細", max: "FreeVideo Max · 極致" })[freevideoQuality] || freevideoQuality : ({ native: "原生／模型專用設定", turbo: "Turbo 快速預覽 · 自動適配", turbo_fast: "FL2VA Turbo · 4 步 v1.1", turbo_quality: "FL2VA Turbo · 8 步 v1.0", turbo_audio: "FL2VA Turbo · 4 步 v1.2", turbo_ref_quality: "Ref Turbo · 8 步 v1.0", turbo_fast_v13: "FL2VA Turbo · 4 步 v1.3", turbo_quality_v11: "FL2VA Turbo · 8 步 v1.1", turbo_ref_fast_v10: "Ref Turbo · 4 步 v1.0", turbo_ref_quality_v11: "Ref Turbo · 8 步 v1.1", turbo_sla: "實驗性 Turbo-SLA", sparse_experimental: "實驗性稀疏加速" })[quality] || quality;
+  const stepsLabel = freevideoPreview ? "8 步（第一階段預覽）" : freevideoRefinement ? "3 步（接續精修）" : freevideo ? ({ fast: "2 步（單階段）", light: "8＋3 步（兩階段）", medium: "8＋3 步（兩階段）", high: "16 步（單階段）", max: "20 步（單階段）" })[freevideoQuality] || "依 FreeVideo 品質設定" : `${compiled.steps ?? payload.steps ?? "依模型設定"}${Number.isFinite(compiled.steps ?? payload.steps) ? " 步" : ""}`;
   const adapter = compiled.model_adapter || compiled.turbo_lora;
   const settings = [`模型：${model}`, `生成品質：${staged ? "FreeVideo 共用兩階段設定" : qualityLabel}`, `採樣步數：${stepsLabel}`, ...(freevideo && !staged && ["light", "medium"].includes(freevideoQuality) ? ["品質提醒：小尺寸的 Light／Medium 可能使用相同計畫，實際尺寸依作者保護規則調整，不保證品質或速度差異。"] : []), ...(adapter ? [`內建組件：${String(adapter).split(/[\\/]/).pop()}`] : []), ...(compiled.scheduler === "manual" ? ["時間表：作者專用設定"] : []), `片長：${compiled.actual_duration ?? compiled.duration ?? payload.duration ?? "依設定"} 秒`, `${staged ? "精修成品尺寸" : "尺寸"}：${compiled.width || "?"} × ${compiled.height || "?"}`, `Seed：${compiled.seed ?? payload.seed ?? "依保存設定"}`];
   if (selection === "dmad_h3_8step") settings.splice(3, 0, "採樣設定：LCM／simple · CFG 1 · 影片／聲音 Shift 12／2 · FP16 解碼");
@@ -3841,9 +3860,11 @@ function syncShortFilmAcceleration() {
     $("#sfQuality").value = "native";
     $("#sfMemoryOptimization").disabled = true;
     $("#sfMemoryOptimization").checked = false;
+    syncFreevideoFastOption("#sfFreevideoQuality");
     $("#sfFreevideoQuality").value = project.freevideo_quality || "medium";
     const quality = $("#sfFreevideoQuality").value;
-    $("#sfFreevideoQualityHint").textContent = ({ light: "Light：兩階段 8＋3 步；小尺寸時可能與 Medium 使用相同實際計畫。", medium: "Medium：兩階段 8＋3 步；小尺寸時可能與 Light 相同，不保證更多細節或更慢，以作者實際計畫為準。", high: "High：單階段 16 步，搭配作者音畫快取。", max: "Max：單階段 20 步，搭配作者音畫快取。" })[quality] || "各鏡頭依所選 FreeVideo 品質生成。";
+    $("#sfFreevideoQualityHint").textContent = ({ fast: "Fast 極速：單階段 2 步、直接像素輸出（實驗）；高動態細節可能閃爍。", light: "Light：兩階段 8＋3 步；小尺寸時可能與 Medium 使用相同實際計畫。", medium: "Medium：兩階段 8＋3 步；小尺寸時可能與 Light 相同，不保證更多細節或更慢，以作者實際計畫為準。", high: "High：單階段 16 步，搭配作者音畫快取。", max: "Max：單階段 20 步，搭配作者音畫快取。" })[quality] || "各鏡頭依所選 FreeVideo 品質生成。";
+    if (freevideoFastSelectionError("fast")) $("#sfFreevideoQualityHint").textContent += " " + freevideoFastSelectionError("fast");
     $("#sfMemoryOptimizationHint").textContent = "FreeVideo 自動管理顯存與解碼；切回 H3 會恢復原選擇。";
     return;
   }
@@ -4142,7 +4163,7 @@ async function compileShortFilmShot(shotId, generate = false) {
     if (error) throw new Error(error);
   }
   if (original.video_model && original.video_model !== "h3") {
-    const error = videoModelSelectionError(original.video_model);
+    const error = videoModelSelectionError(original.video_model, null, original.freevideo_quality);
     if (error) throw new Error(error);
   }
   const projectId = original.id;
@@ -4342,7 +4363,7 @@ async function runShortFilmBatch(resume = false) {
   const project = activeShortFilmProject();
   const selection = (resume ? shortFilmBatch?.snapshot?.video_model : project?.video_model) || "h3";
   if (selection !== "h3") {
-    const error = videoModelSelectionError(selection);
+    const error = videoModelSelectionError(selection, null, resume ? shortFilmBatch?.snapshot?.freevideo_quality : project?.freevideo_quality);
     if (error) { toast(error, true); return; }
   }
   if (!project || !shortFilmFlatten(project).length) return toast("請先建立至少一個鏡頭。", true);

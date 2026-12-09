@@ -21,6 +21,11 @@ const animaVariants = (ready=true) => {
   status.variants.push({id:'anima_rgba',ready,modes:['generate'],mode_ready:{generate:ready,edit:false},native_alpha:true,fixed_steps:30,generation_min_dimension:512,generation_max_dimension:1536,generation_dimension_step:64,generation_max_pixels:2359296,reference_limit:0,lora_supported:false,error:ready?'':'Anima RGBA 模型尚未安裝'});
   return status;
 };
+const h3ImageVariants = (ready=true) => {
+  const status=animaVariants();
+  status.variants.push({id:'h3_image',label:'MiniMax H3 Image',ready,steps:6,fixed_steps:6,modes:['generate','edit'],mode_ready:{generate:ready,edit:ready},generation_min_dimension:256,generation_max_dimension:2048,generation_dimension_step:32,generation_max_pixels:4194304,reference_limit:10,transparent_supported:false,lora_supported:false,error:ready?'':'H3 Image 模型尚未安裝'});
+  return status;
+};
 const imageJob = extra => ({id:a,name:'來源圖片',mode:'generate',status:'completed',width:1024,height:1024,steps:25,seed:42,prompt:'來源描述',transparent:false,reference_resolution:1024,image_asset_ids:[],...extra});
 function deferred() { let resolve; const promise=new Promise(done=>{resolve=done;}); return {promise,resolve}; }
 
@@ -247,7 +252,7 @@ test('upscale results use their recorded source variant for editing and never tr
 test('result cards and details distinguish Qwen models legacy and Real-ESRGAN models',async()=>{
   const f=await fixture({jobs:[imageJob({model_variant:'turbo'}),imageJob({id:b}),imageJob({id:c,mode:'upscale',scale:2,source_model_variant:'turbo'})]});
   assert.match(f.el('imageJobs').innerHTML,/模型：Qwen 官方 Turbo · 快速 8 步/); assert.match(f.el('imageJobs').innerHTML,/模型：Qwen 原版 · 精細生成/); assert.match(f.el('imageJobs').innerHTML,/模型：Real-ESRGAN · 增強放大/);
-  const html=fs.readFileSync(path.join(__dirname,'../static/images.html'),'utf8'); assert.match(html,/id="imageModel"/); assert.match(html,/images.js\?v=20261103-connection-recovery/); assert.match(html,/<option value="flux3">FLUX 3 Image Klein/);
+  const html=fs.readFileSync(path.join(__dirname,'../static/images.html'),'utf8'); assert.match(html,/id="imageModel"/); assert.match(html,/images.js\?v=20261113-h3-image/); assert.match(html,/<option value="flux3">FLUX 3 Image Klein/);
 });
 
 test('FLUX edit selection preserves Qwen options across reload and submits only its fixed edit settings',async()=>{
@@ -701,4 +706,108 @@ test('Anima interface explains native transparency author recipe and both licens
   assert.match(f.el('imageLicenseText').textContent,/Apache-2.0.*基礎模型.*生成圖片商用.*付費.*另取得授權/);
   const html=fs.readFileSync(path.join(__dirname,'../static/images.html'),'utf8'); assert.match(html,/<option value="anima_rgba">Anima RGBA · 動漫透明圖/); assert.match(html,/circlestone-labs\/Anima/); assert.match(html,/不經 AI 翻譯或改寫/); assert.match(html,/worst quality, low quality/);
   f.el('imageModel').value='standard'; await f.fire('imageModel','input'); assert.equal(f.el('animaPromptHelp').classList.contains('hidden'),true); assert.equal(f.el('animaBaseLicense').classList.contains('hidden'),true); assert.equal(f.el('imageLoraSection').classList.contains('hidden'),false);
+});
+
+test('H3 Image generates with its fixed recipe while preserving unused references and Qwen options',async()=>{
+  const name='qwen_image_2_1/style.safetensors',prompt='窗邊深藍陶杯，保留完整描述。';
+  const f=await fixture({status:{...h3ImageVariants(),loras:[name]},draft:{imageMode:'edit',imagePrompt:prompt,imageName:'原工作',imageSteps:'37',imageWidth:'1344',imageHeight:'768',imageTransparent:true,referenceResolution:'512',imageLora:name,imageLoraStrength:'0.65',editTemplate:'cutout',refs:[{id:a},{id:b}]}});
+  f.el('imageModel').value='h3_image';await f.fire('imageModel','input');
+  assert.equal(f.el('imageMode').value,'edit');assert.equal(f.el('imageSteps').value,'6');assert.equal(f.el('imageSteps').disabled,true);
+  assert.equal(f.el('imageTransparent').checked,false);assert.equal(f.el('imageTransparent').disabled,true);assert.equal(f.el('referenceResolution').disabled,true);
+  assert.equal(f.el('imageLoraSection').classList.contains('hidden'),true);assert.equal(f.el('imageNegativePrompt').disabled,true);assert.equal(f.el('animaNegativePrompt').classList.contains('hidden'),true);
+  assert.equal(f.el('editStyleOption').disabled,false);assert.equal(f.el('editCutoutOption').disabled,true);assert.equal(f.el('editTemplate').value,'');
+  f.el('imageMode').value='generate';await f.fire('imageMode','input');
+  f.el('imageSteps').value='1';f.el('imageTransparent').checked=true;f.el('referenceResolution').value='2048';
+  await f.fire('imageForm','submit');
+  const payload=JSON.parse(f.calls.find(call=>call.url==='/api/images/jobs').options.body);
+  assert.equal(payload.model_variant,'h3_image');assert.equal(payload.mode,'generate');assert.equal(payload.steps,6);assert.equal(payload.transparent,false);
+  assert.equal(payload.width,1344);assert.equal(payload.height,768);assert.equal(payload.reference_resolution,1024);assert.equal(payload.lora_name,'');assert.equal(payload.lora_strength,0);assert.equal(payload.negative_prompt,undefined);assert.deepEqual(payload.image_asset_ids,[]);assert.equal(payload.prompt,prompt);
+  assert.deepEqual(f.draft().refs,[{id:a},{id:b}]);assert.equal(f.draft().standardImageSteps,'37');assert.equal(f.draft().imageLora,name);assert.equal(f.draft().qwenModelSettings.transparent,true);assert.equal(f.draft().qwenModelSettings.referenceResolution,'512');assert.equal(f.el('imageName').value,'原工作');
+});
+
+test('H3 Image editing sends ordered references and a bounded main-image canvas without rewriting the prompt',async()=>{
+  const prompt='保留 <Picture 1> 的姿勢，參考 <Picture 2> 的材質。';
+  const f=await fixture({status:h3ImageVariants(),draft:{imageModel:'h3_image',imageMode:'edit',imagePrompt:prompt,imageWidth:'1344',imageHeight:'768',refs:[{id:a},{id:b}]}});
+  assert.equal(f.el('referenceFiles').multiple,true);assert.equal(f.el('h3EditingSize').classList.contains('hidden'),false);assert.equal(f.el('qwenEditingSize').classList.contains('hidden'),true);assert.equal(f.el('fluxEditingSize').classList.contains('hidden'),true);
+  assert.match(f.el('referenceHint').textContent,/<Picture 1>.*<Picture 2>/);assert.match(f.el('imagePrompt').placeholder,/<Picture 1>/);
+  await f.click('referenceList',{primary:'1'});await f.fire('imageForm','submit');
+  const payload=JSON.parse(f.calls.find(call=>call.url==='/api/images/jobs').options.body);
+  assert.equal(payload.model_variant,'h3_image');assert.equal(payload.mode,'edit');assert.deepEqual(payload.image_asset_ids,[b,a]);assert.equal(payload.prompt,prompt);assert.equal(payload.width,1024);assert.equal(payload.height,1024);assert.equal(payload.steps,6);assert.equal(payload.reference_resolution,1024);assert.equal(payload.transparent,false);
+  assert.equal(f.el('imageWidth').value,'1344');assert.equal(f.el('imageHeight').value,'768');
+});
+
+test('H3 Image never falls back to another ready model when its mode or inventory is unavailable',async()=>{
+  const noModes=h3ImageVariants();delete noModes.variants.at(-1).modes;
+  const generationUnavailable=h3ImageVariants();generationUnavailable.variants.at(-1).mode_ready.generate=false;generationUnavailable.variants.at(-1).mode_errors={generate:'缺少生成節點'};
+  const editingUnavailable=h3ImageVariants();editingUnavailable.variants.at(-1).mode_ready.edit=false;editingUnavailable.variants.at(-1).mode_errors={edit:'缺少編輯節點'};
+  for(const [status,mode] of [[h3ImageVariants(false),'generate'],[animaVariants(),'generate'],[{},'edit'],[noModes,'edit'],[generationUnavailable,'generate'],[editingUnavailable,'edit']]) {
+    const f=await fixture({status,draft:{imageModel:'h3_image',imageMode:mode,imagePrompt:'保留原稿',refs:[{id:a}]}});
+    assert.equal(f.el('imageModel').value,'h3_image');assert.equal(f.el('generateImage').disabled,true);
+    await f.fire('imageForm','submit');assert.equal(f.calls.some(call=>call.url==='/api/images/jobs'),false);assert.equal(f.el('imagePrompt').value,'保留原稿');assert.deepEqual(f.draft().refs,[{id:a}]);
+  }
+});
+
+test('Qwen H3 Image FLUX and Anima preserve separate modes and Qwen preferences through reload',async()=>{
+  const name='qwen_image_2_1/style.safetensors',status={...h3ImageVariants(),loras:[name]};
+  const f=await fixture({status,draft:{imageMode:'edit',imagePrompt:'未送出的原稿',imageWidth:'1280',imageHeight:'736',imageSteps:'39',imageTransparent:true,referenceResolution:'2048',editTemplate:'cutout',imageSeed:'321',imageSeedAuto:false,imageLora:name,imageLoraStrength:'0.65',refs:[{id:a},{id:b}]}});
+  f.el('imageModel').value='h3_image';await f.fire('imageModel','input');f.el('imageMode').value='generate';await f.fire('imageMode','input');
+  f.el('imageModel').value='flux3';await f.fire('imageModel','input');f.el('imageMode').value='edit';await f.fire('imageMode','input');
+  f.el('imageModel').value='anima_rgba';await f.fire('imageModel','input');f.el('imageWidth').value='768';f.el('imageHeight').value='1024';f.el('imageNegativePrompt').value='保留排除內容';await f.fire('imageNegativePrompt','input');
+  f.el('imageModel').value='h3_image';await f.fire('imageModel','input');
+  assert.equal(f.el('imageMode').value,'generate');assert.equal(f.el('imageWidth').value,'1280');assert.equal(f.el('imageHeight').value,'736');
+  const saved=f.draft(), restored=await fixture({status,draft:saved});
+  assert.equal(restored.el('imageModel').value,'h3_image');assert.equal(restored.el('imageSteps').value,'6');assert.equal(restored.el('imageMode').value,'generate');assert.equal(restored.el('imageNegativePrompt').value,'保留排除內容');
+  restored.el('imageModel').value='standard';await restored.fire('imageModel','input');
+  assert.equal(restored.el('imageSteps').value,'39');assert.equal(restored.el('imageMode').value,'edit');assert.equal(restored.el('imageTransparent').checked,true);assert.equal(restored.el('referenceResolution').value,'2048');assert.equal(restored.el('editTemplate').value,'cutout');assert.equal(restored.el('imageLora').value,name);assert.equal(restored.el('imageLoraStrength').value,'0.65');assert.equal(restored.el('imageWidth').value,'1280');assert.equal(restored.el('imageHeight').value,'736');assert.equal(restored.el('imagePrompt').value,'未送出的原稿');assert.equal(restored.el('imageSeed').value,'321');assert.equal(restored.el('imageSeedAuto').checked,false);assert.deepEqual(restored.draft().refs,[{id:a},{id:b}]);
+  restored.el('imageModel').value='flux3';await restored.fire('imageModel','input');assert.equal(restored.el('imageMode').value,'edit');assert.equal(restored.el('imageSteps').value,'16');
+  restored.el('imageModel').value='h3_image';await restored.fire('imageModel','input');assert.equal(restored.el('imageMode').value,'generate');assert.equal(restored.el('imageSteps').value,'6');
+  restored.el('imageModel').value='turbo';await restored.fire('imageModel','input');assert.equal(restored.el('imageSteps').value,'8');assert.equal(restored.el('imageMode').value,'edit');assert.equal(restored.el('imageTransparent').checked,true);
+  assert.equal(restored.calls.some(call=>call.url==='/api/images/jobs'),false);
+});
+
+test('H3 Image history reuse and continuation retain the source model and fixed editing recipe',async()=>{
+  const name='qwen_image_2_1/style.safetensors';
+  for(const action of ['reuse','continue']) {
+    const job=imageJob({model_variant:'h3_image',mode:'edit',steps:6,width:768,height:1024,image_asset_ids:[b,a],seed:101,original_prompt:'只改外套',prompt:'Actual <Picture 1> edit',transparent:false});
+    const f=await fixture({status:{...h3ImageVariants(),loras:[name]},draft:{imageSteps:'38',imageWidth:'1344',imageHeight:'768',imageLora:name,imageLoraStrength:'0.7'},jobs:[job]});
+    await f.click('imageJobs',{[action]:a});assert.equal(f.el('imageModel').value,'h3_image');assert.equal(f.el('imageMode').value,'edit');assert.equal(f.el('imageSteps').value,'6');assert.equal(f.el('imageTransparent').checked,false);assert.equal(f.el('imageWidth').value,'1344');assert.equal(f.el('imageHeight').value,'768');
+    assert.equal(f.el('imagePrompt').value,action==='reuse'?'只改外套':'');assert.deepEqual(f.draft().refs,action==='reuse'?[{id:b},{id:a}]:[{id:c}]);
+    await f.fire('imageForm','submit');const payload=JSON.parse(f.calls.find(call=>call.url==='/api/images/jobs').options.body);assert.equal(payload.model_variant,'h3_image');assert.equal(payload.steps,6);assert.equal(payload.transparent,false);assert.equal(payload.lora_name,'');assert.equal(payload.width,1024);assert.equal(payload.height,1024);
+    f.el('imageModel').value='standard';await f.fire('imageModel','input');assert.equal(f.el('imageSteps').value,'38');assert.equal(f.el('imageLora').value,name);assert.equal(f.el('imageLoraStrength').value,'0.7');
+  }
+  const f=await fixture({status:h3ImageVariants(),jobs:[imageJob({model_variant:'h3_image',steps:6,width:1536,height:1024})]});
+  await f.click('imageJobs',{reuse:a});assert.equal(f.el('imageMode').value,'generate');assert.equal(f.el('imageWidth').value,1536);assert.equal(f.el('imageHeight').value,1024);
+});
+
+test('H3 Image size validation preserves invalid dimensions and accepts the tool bounds',async()=>{
+  for(const [width,height] of [[255,1024],[1025,1024],[2049,1024],[1024,0]]) {
+    const f=await fixture({status:h3ImageVariants(),draft:{imageModel:'h3_image',imageWidth:String(width),imageHeight:String(height)}});
+    assert.equal(f.el('imageWidth').value,String(width));assert.equal(f.el('imageHeight').value,String(height));assert.equal(f.el('generateImage').disabled,true);assert.match(f.el('generationSizeStatus').textContent,/256～2048.*32.*原尺寸已保留/);
+    await f.fire('imageForm','submit');assert.equal(f.calls.some(call=>call.url==='/api/images/jobs'),false);
+  }
+  for(const size of [256,2048]) {
+    const f=await fixture({status:h3ImageVariants(),draft:{imageModel:'h3_image',imageWidth:String(size),imageHeight:String(size)}});
+    assert.equal(f.el('generateImage').disabled,false);await f.fire('imageForm','submit');const payload=JSON.parse(f.calls.find(call=>call.url==='/api/images/jobs').options.body);assert.equal(payload.width,size);assert.equal(payload.height,size);
+  }
+  const status=h3ImageVariants();status.variants.at(-1).generation_max_pixels=1048576;
+  const f=await fixture({status,draft:{imageModel:'h3_image',imageWidth:'1536',imageHeight:'1024'}});assert.equal(f.el('generateImage').disabled,true);assert.match(f.el('generationSizeStatus').textContent,/1,048,576/);assert.equal(f.el('imageWidth').value,'1536');
+});
+
+test('H3 Image enforces profile reference limits and only retags the inserted template',async()=>{
+  const status=h3ImageVariants();status.variants.at(-1).reference_limit=2;
+  const f=await fixture({status,draft:{imageModel:'h3_image',imageMode:'edit',imagePrompt:'原稿保留圖 1。',refs:[{id:a},{id:b},{id:c}]}});
+  assert.equal(f.el('generateImage').disabled,true);assert.deepEqual(f.draft().refs,[{id:a},{id:b},{id:c}]);assert.match(f.el('referenceStatus').textContent,/最多可使用 2 張/);
+  await f.fire('imageForm','submit');await f.fire('referenceDrop','drop',{dataTransfer:{files:[{name:'extra.png'}]}});assert.equal(f.calls.some(call=>call.url==='/api/images/jobs'||call.url==='/api/assets'),false);
+  await f.click('referenceList',{remove:'2'});f.el('editTemplate').value='style';await f.fire('insertTemplate','click');
+  assert.match(f.el('imagePrompt').value,/^原稿保留圖 1。\n以<Picture 1>.*<Picture 2>/);assert.equal(f.el('generateImage').disabled,false);
+  const before=f.el('imagePrompt').value;f.el('editTemplate').value='cutout';await f.fire('insertTemplate','click');assert.equal(f.el('imagePrompt').value,before);assert.equal(f.el('imageTransparent').checked,false);assert.match(f.el('formMessage').textContent,/不提供透明去背/);
+});
+
+test('H3 Image displays its own license fixed recipe and actual prompt without changing other licenses',async()=>{
+  const job=imageJob({model_variant:'h3_image',steps:6,original_prompt:'原稿',prompt:'Actual <Picture 1> description'});
+  const f=await fixture({status:h3ImageVariants(),draft:{imageModel:'h3_image'},jobs:[job]});
+  assert.equal(f.el('imageLicenseBadge').textContent,'商用／服務有條件');assert.match(f.el('imageLicenseText').textContent,/H3 Image Community.*US\$100 萬.*第三方.*書面授權/);assert.match(f.el('imageLicenseLink').href,/MiniMaxAI\/MiniMax-H3-Image\/blob\/main\/LICENSE/);
+  assert.match(f.el('imageStepsHint').textContent,/6 步.*強度 1.*PDD/);assert.match(f.el('imageJobs').innerHTML,/MiniMax H3 Image.*固定 6 步/);assert.match(f.el('imageJobs').innerHTML,/實際生成描述.*Actual &lt;Picture 1&gt; description/);
+  const html=fs.readFileSync(path.join(__dirname,'../static/images.html'),'utf8');assert.match(html,/<option value="h3_image">MiniMax H3 Image/);assert.match(html,/id="h3EditingSize".*約 1MP.*16 GB/);
+  f.el('imageModel').value='standard';await f.fire('imageModel','input');assert.equal(f.el('imageLicenseBadge').textContent,'研究／評估版');assert.match(f.el('imageLicenseLink').href,/Qwen\/Qwen-Image-2.1/);
 });

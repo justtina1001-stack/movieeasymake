@@ -14,7 +14,7 @@ from domain import (CompiledRequest, RequestError, build_workflow, compile_reque
                     required_asset_ids, resolve_video_vae, validate_runtime_inventory)
 from settings import ConnectionSettings
 from video_models import (FREEVIDEO_QUALITY_RECIPES, VIDEO_MODEL_FREEVIDEO, VIDEO_MODEL_H3,
-                          VIDEO_MODES, freevideo_node_support, normalize_freevideo_quality, video_model_profiles)
+                          VIDEO_MODES, freevideo_node_support, freevideo_fast_node_support, normalize_freevideo_quality, video_model_profiles)
 
 
 A, B, C, V, AUDIO = (letter * 32 for letter in "abcde")
@@ -179,9 +179,23 @@ class FreeVideoCompileTests(unittest.TestCase):
         self.assertTrue(profiles[VIDEO_MODEL_FREEVIDEO]["ready"])
         self.assertFalse(profiles[VIDEO_MODEL_H3]["ready"])
 
+    def test_fast_requires_verified_optional_pack_and_does_not_preview(self):
+        compiled = compile_request(payload(freevideo_quality="fast"))
+        self.assertTrue(any("pi-H3" in warning for warning in compiled.warnings))
+        self.assertEqual(self.graph(compiled)["2"]["inputs"]["fast_mode"], "fast2")
+        ready = {"freevideo_nodes_ready": True, "freevideo_runtime_ready": True}
+        with self.assertRaisesRegex(RequestError, "install-fast"):
+            validate_runtime_inventory(compiled, ready)
+        validate_runtime_inventory(compiled, {**ready, "freevideo_fast_supported": True})
+        with self.assertRaisesRegex(RequestError, "先看預覽"):
+            compile_request(payload(freevideo_quality="fast", freevideo_preview_first=True))
+
     def test_nodes_require_exact_media_and_sampling_contract(self):
         schemas = freevideo_schemas()
         self.assertTrue(freevideo_node_support(schemas))
+        self.assertFalse(freevideo_fast_node_support(schemas))
+        schemas["FreeVideoGenerate"]["input"]["optional"]["fast_mode"] = [["none", "fast2"]]
+        self.assertTrue(freevideo_fast_node_support(schemas))
         altered = copy.deepcopy(schemas)
         altered["FreeVideoGenerate"]["input"]["optional"]["media"] = ["CONDITIONING"]
         self.assertFalse(freevideo_node_support(altered))
@@ -193,6 +207,8 @@ class FreeVideoInventoryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.schemas = freevideo_schemas()
         self.remote_state = {"ready": False}
+        self.fast_state = {"published": True, "present": False}
+        self.capabilities = {"fast_mode": {"listed": True}}
         app = web.Application()
         async def object_info(request):
             name = request.match_info["node"]
@@ -201,9 +217,15 @@ class FreeVideoInventoryTests(unittest.IsolatedAsyncioTestCase):
             return web.json_response({"system": {"comfyui_version": "0.42.0"}, "devices": []})
         async def setup(request):
             return web.json_response(self.remote_state)
+        async def fast_pack(request):
+            return web.json_response(self.fast_state)
+        async def capabilities(request):
+            return web.json_response(self.capabilities)
         app.router.add_get("/object_info/{node}", object_info)
         app.router.add_get("/system_stats", stats)
         app.router.add_get("/freevideo/setup", setup)
+        app.router.add_get("/freevideo/fast-pack", fast_pack)
+        app.router.add_get("/freevideo/capabilities", capabilities)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         self.site = web.TCPSite(self.runner, "127.0.0.1", 0)
@@ -237,6 +259,20 @@ class FreeVideoInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(inventory["freevideo_runtime_error"], "missing pack")
         with patch("freevideo_runtime.freevideo_runtime_status", return_value={"ready": True}):
             self.assertTrue((await self.client.model_inventory(refresh=True))["freevideo_runtime_ready"])
+
+    async def test_fast_requires_schema_and_exact_pack_readiness(self):
+        self.remote_state = {"ready": True}
+        self.fast_state = {"published": True, "present": True, "private": "not-exposed"}
+        self.assertFalse((await self.client.model_inventory(refresh=True))["freevideo_fast_supported"])
+        self.schemas["FreeVideoGenerate"]["input"]["optional"]["fast_mode"] = [["none", "fast2"]]
+        inventory = await self.client.model_inventory(refresh=True)
+        self.assertTrue(inventory["freevideo_fast_supported"])
+        self.assertNotIn("not-exposed", json.dumps(inventory))
+        self.fast_state["present"] = 1
+        self.assertFalse((await self.client.model_inventory(refresh=True))["freevideo_fast_supported"])
+        self.fast_state["present"] = True
+        self.capabilities = {"fast_mode": {"listed": False, "unlisted_reason": "engine"}}
+        self.assertFalse((await self.client.model_inventory(refresh=True))["freevideo_fast_supported"])
 
 
 if __name__ == "__main__":
